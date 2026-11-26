@@ -2,7 +2,7 @@
 
 Loopp Support Desk is a customer-support assessment built around a $24 renewal. Ask whether it qualifies for a refund, confirm by voice and look up the receipt in chat. Switching from Pro to Starter opens an isolated workspace with the same invoice age and a different applicable policy. All accounts and financial actions are fictional.
 
-**[Open the live demo](https://loopp-support-desk.vercel.app)** and enter the reviewer code supplied by the applicant. Choose **Pro** and start with **Check a refund**. Voice mode requires microphone access.
+**[Open the live demo](https://loopp-support-desk.vercel.app)** and select **Check a refund**. Your browser opens its own Pro demo account. You can switch to Starter to compare policies or enable the microphone to continue by voice.
 
 ## Run locally
 
@@ -65,6 +65,6 @@ The 60 fixtures exercise the guardrails with a deterministic planner. Four live 
 
 ## Hosting and spend
 
-The Vercel configuration routes the frontend and FastAPI service under one origin. Use a dedicated Postgres project with pgvector, initialize the schema and live index once, and configure the four server settings in `.env.example`. Use a non-public schema and a restricted database login for the deployed API. Set a reviewer code before enabling publicly reachable paid requests. The underlying deployment uses [Vercel Services](https://vercel.com/docs/services) and [Supabase pgvector](https://supabase.com/docs/guides/ai/vector-columns).
+The Vercel configuration routes the frontend and FastAPI service under one origin. The public demo uses a dedicated Postgres project with pgvector, a private schema and a restricted database login. For a new deployment, initialize the schema and live index once, then configure `DATABASE_URL`, `OPENAI_API_KEY` and `OPERATOR_TOKEN` on the server. Leave `REVIEWER_CODE` unset for direct access. The API rate-limits workspace creation, chat turns and voice sessions. [Vercel Services](https://vercel.com/docs/services) and [Supabase pgvector](https://supabase.com/docs/guides/ai/vector-columns).
 
 The development pool admits at most $1 of estimated and reserved usage. Production admits $3, with $1 headroom under the $5 assessment budget. Keep one durable ledger per pool across redeployments. Avoid activating a fresh development pool after already using the local allowance. Unknown charges stay reserved. The operator screen shows used or reserved funds, and the voice meter estimates the cost of connection time. OpenAI billing is the source of truth for actual charges.
