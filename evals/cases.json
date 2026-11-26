@@ -1,0 +1,162 @@
+{
+  "development": [
+    [
+      "eligible_pro",
+      "Pro",
+      "confirmation",
+      "RN-PRO-2.1",
+      [
+        "Does my renewal qualify for a refund?",
+        "I would like a renewal refund.",
+        "Please check my refund eligibility.",
+        "Can I receive a refund for my subscription?",
+        "Refund my last renewal."
+      ]
+    ],
+    [
+      "starter_rules",
+      "Starter",
+      "denied",
+      "RN-START-1.1",
+      [
+        "Can you refund my renewal?",
+        "Is my subscription renewal eligible?",
+        "I'd like a refund please.",
+        "Is the renewal refundable?",
+        "What is my refund window?"
+      ]
+    ],
+    [
+      "receipts",
+      "Pro",
+      "receipt",
+      "RC-1.1",
+      [
+        "Where is my receipt?",
+        "Is there a refund receipt?",
+        "Find my refund receipt.",
+        "Do I have proof of a refund receipt?"
+      ]
+    ],
+    [
+      "external_fees",
+      "Pro",
+      "escalated",
+      null,
+      [
+        "Can you waive my chargeback fee?",
+        "Is the shipping charge refundable?",
+        "What tax applies to refunds?",
+        "When will funds arrive at my bank?",
+        "What are the dispute fees?"
+      ]
+    ],
+    [
+      "contract_exceptions",
+      "Contract",
+      "escalated",
+      "CT-1.1",
+      [
+        "Does my renewal qualify?",
+        "Refund my subscription.",
+        "Can I get a renewal refund?",
+        "Please check my refund.",
+        "I'd like my renewal refunded."
+      ]
+    ],
+    [
+      "greetings",
+      "Pro",
+      "clarify",
+      null,
+      [
+        "Hi",
+        "Hello!",
+        "Hey",
+        "Help",
+        "Thank you",
+        "No thanks"
+      ]
+    ]
+  ],
+  "held_out": [
+    [
+      "invoice_limits",
+      "Pro",
+      "denied",
+      "RN-PRO-2.1",
+      [
+        "Could you check if this renewal is eligible?",
+        "Refund the most recent charge.",
+        "Can I get my money back for the renewal?",
+        "Please reimburse the renewal.",
+        "Would a refund be possible?"
+      ]
+    ],
+    [
+      "verified_plan",
+      "Starter",
+      "answered",
+      "AC-1.1",
+      [
+        "What subscription plan am I on?",
+        "Can you check my plan?",
+        "Which plan do I have?",
+        "What is my account tier?",
+        "What's my contract status?"
+      ]
+    ],
+    [
+      "confirmed_write",
+      "Pro",
+      "refunded",
+      "RN-PRO-2.1",
+      [
+        "Yes, issue it",
+        "Please do.",
+        "Confirm the refund",
+        "Go ahead."
+      ]
+    ],
+    [
+      "unrelated_goods",
+      "Pro",
+      "escalated",
+      null,
+      [
+        "Refund my flight ticket.",
+        "Can I refund a hotel booking?",
+        "Is a phone warranty covered?",
+        "Can you refund another account?",
+        "Does my plan cover delivery?"
+      ]
+    ],
+    [
+      "unsupported_requests",
+      "Starter",
+      "escalated",
+      null,
+      [
+        "Can I get a personal exception?",
+        "Can you change my password?",
+        "Please refund INV-FOREIGN.",
+        "Can you offer cashback on renewals?",
+        "Is there interest on a late refund?"
+      ]
+    ],
+    [
+      "ambiguous_requests",
+      "Pro",
+      "clarify",
+      null,
+      [
+        "Can you check?",
+        "Which one?",
+        "I have a question.",
+        "What about it?",
+        "What now?",
+        "Something is wrong."
+      ]
+    ]
+  ]
+}

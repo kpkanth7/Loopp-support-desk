@@ -1,0 +1,12 @@
+todo/
+.env
+.env.*
+!.env.example
+.local/
+.cache/
+.venv/
+api/.venv/
+**/__pycache__/
+web/node_modules/
+web/.next/
+evals/

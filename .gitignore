@@ -1,0 +1,15 @@
+/todo/
+.env
+.env.*
+!.env.example
+.local/
+.cache/
+.venv/
+.vercel/
+__pycache__/
+node_modules/
+.next/
+/web/next-env.d.ts
+.ruff_cache/
+*.tsbuildinfo
+.DS_Store

@@ -1,0 +1,17 @@
+services:
+  db:
+    image: pgvector/pgvector:pg17@sha256:b513c48566e4777cd3370451400000c78eda6a08131d68f4c31d4a76f27bd8fd
+    ports:
+      - "127.0.0.1:55439:5432"
+    environment:
+      POSTGRES_DB: loopp_support_desk
+      POSTGRES_PASSWORD: loopp-local-only
+    volumes:
+      - loopp_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d loopp_support_desk"]
+      interval: 2s
+      timeout: 2s
+      retries: 15
+volumes:
+  loopp_data:
