@@ -263,7 +263,7 @@ def make_app(store=None, provider=None):
         alerts = [
             f"{b['pool']} allowance above 80%"
             for b in budgets
-            if b["used"] >= b["cap"] * 0.8
+            if b["cap"] > 0 and b["used"] >= b["cap"] * 0.8
         ]
         if (
             sum(

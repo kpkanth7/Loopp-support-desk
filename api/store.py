@@ -8,6 +8,7 @@ import sqlite3
 import time
 from contextlib import contextmanager
 from pathlib import Path
+from urllib.parse import urlsplit
 
 ROOT = Path(__file__).resolve().parent
 LOCAL = ROOT.parent / ".local" / "loopp-support-desk.sqlite3"
@@ -57,11 +58,18 @@ class Store:
             import psycopg
             from psycopg.rows import dict_row
 
+            tls = {}
+            if (urlsplit(self.dsn).hostname or "").endswith(".pooler.supabase.com"):
+                tls = {
+                    "sslmode": "verify-full",
+                    "sslrootcert": str(ROOT / "supabase-ca.crt"),
+                }
             conn = psycopg.connect(
                 self.dsn,
                 row_factory=dict_row,
                 connect_timeout=5,
                 prepare_threshold=None,
+                **tls,
             )
         else:
             self.path.parent.mkdir(parents=True, exist_ok=True)
