@@ -2,6 +2,8 @@
 
 Loopp Support Desk is a customer-support assessment built around a $24 renewal. Ask whether it qualifies for a refund, confirm by voice and look up the receipt in chat. Switching from Pro to Starter opens an isolated workspace with the same invoice age and a different applicable policy. All accounts and financial actions are fictional.
 
+**[Open the live demo](https://loopp-support-desk.vercel.app)** and enter the reviewer code supplied by the applicant. Choose **Pro** and start with **Check a refund**. Voice mode requires microphone access.
+
 ## Run locally
 
 Use Node 22, npm, Python 3.13 and uv. Docker runs the same pgvector engine used by the hosted backend.
@@ -57,6 +59,7 @@ npm --prefix web run build
 | Fixture billing facts | 0 unsupported among 191 checks of amounts, identifiers, eligibility, policy limits, account facts and citations. Negative controls catch fabricated amounts and receipts. |
 | Live smoke sample | Three text conversations produced the expected Pro eligibility, Starter denial and human ticket. One synthetic microphone recording produced interim and final captions, grounded eligibility and speech playback. The four stored turns passed 19 targeted billing-fact checks. |
 | Browser behavior | Chrome showed the first answer while the second SSE frame was withheld. Refund, reload, session switching, trace access and mobile width passed. A separate virtual-mic test interrupted active browser speech via the actual audio worklet. |
+| Hosted walkthrough | On Vercel and Supabase, Chrome streamed the Pro eligibility answer and opened the tool trace. Synthetic microphone audio produced interim captions and a final “Yes, please.” The refund committed once, a second audio input interrupted browser speech, and a subsequent chat lookup retrieved the receipt after reload. |
 
 The 60 fixtures exercise the guardrails with a deterministic planner. Four live turns are a smoke sample. The targeted fact checker covers the billing domain and does not estimate a general model hallucination rate. The live embedding threshold is provisional. The offline sweep shows how raising the threshold changes evidence coverage. Real room noise, device-specific voices and production latency still require testing on the recording device.
 
