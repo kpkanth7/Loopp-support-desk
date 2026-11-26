@@ -90,7 +90,7 @@ class SupportTests(unittest.TestCase):
 
     def test_cross_mode_and_timeout_after_commit(self):
         self.ask("Refund my last renewal")
-        recovered = self.ask("Yes", mode="voice", fault="after_commit")
+        recovered = self.ask("Yes, please.", mode="voice", fault="after_commit")
         self.assertIn("tool.failed", [e["type"] for e in recovered])
         receipt = self.ask("Find my refund receipt")
         repeated = self.ask("Yes")

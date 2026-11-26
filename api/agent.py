@@ -31,7 +31,7 @@ LABELS = {
     "clarify": "Clarifying request",
 }
 CONFIRM = re.compile(
-    r"(?:yes(?: please)?|please do|go ahead|confirm(?: (?:the |my )?refund)?|yes[, ]+issue (?:it|the refund)|do it|issue it)[.! ]*",
+    r"(?:yes(?:,?\s+please)?|please do|go ahead|confirm(?: (?:the |my )?refund)?|yes[, ]+issue (?:it|the refund)|do it|issue it)[.! ]*",
     re.I,
 )
 REFUND = re.compile(
