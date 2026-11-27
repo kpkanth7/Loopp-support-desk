@@ -1,6 +1,6 @@
 # Loopp Support Desk
 
-Loopp Support Desk is a customer-support assessment built around a $24 renewal. Ask whether it qualifies for a refund, confirm by voice and look up the receipt in chat. Switching from Pro to Starter opens an isolated workspace with the same invoice age and a different applicable policy. All accounts and financial actions are fictional.
+Loopp Support Desk helps customers identify a subscription charge, understand a refund decision, and find a receipt or support case. Chat and voice share the same conversation and invoice. All accounts and financial actions are fictional.
 
 The [hosted desk](https://loopp-support-desk.vercel.app) currently requires a private development access code. For local testing, follow the setup below. Once the public demo launches, opening the same link will start a Pro workspace. Select **Check a refund** to try it.
 
@@ -30,15 +30,18 @@ Open [the local desk](http://127.0.0.1:3000). For live chat and transcription, s
 
 ## Try the assessment
 
-1. Select **Check a refund** on Pro. Inspect the tier, policy excerpt, similarity and completed tools in **Turn trace**.
-2. Enable **Voice mode** and say “yes, please.” While the assistant speaks, interrupt it, then ask for the receipt in chat. Live mode streams mic audio to OpenAI for transcription. The browser speaks the verified sentences. Fixture mode uses browser dictation when supported.
-3. Switch to Starter and repeat the eligibility question. Pro allows seven days and Starter allows three. Both invoices are five days old. Ask about a chargeback fee to open a human-review case.
-4. Under **Recovery controls**, select a policy timeout for the next lookup or a lost response before confirming a refund. The latter reads the committed receipt back from the ledger. Operations shows recent failures and budget alerts behind a separate operator token.
+| Demo customer | What to try in a fresh workspace |
+| --- | --- |
+| Jamie Davis · Pro | Select **Check a refund** on the $24 studio renewal. Enable **Voice mode** at the top of the desk and say “Yes, please.” Interrupt the spoken reply and ask for the refund receipt in chat. |
+| Mina Patel · Starter | Ask whether the $12 renewal qualifies. It was billed five days ago and the window is three days. Ask “Why not?”, then “When was my last renewal?” to get the reason and the invoice date. |
+| Rowan Brooks · Contract | Select **Review contract refund** on the $180 team invoice. Negotiated terms require a person to review it. Ask for the case number to retrieve the existing case. |
+
+Select **Turn trace** to inspect the policy evidence and tool decisions. **Clear chat** clears conversational memory and pending confirmation. Receipts, cases and the invoice stay on the account. **Switch** opens a fresh scenario. Under **Recovery controls**, try a policy timeout or a lost response after a refund commits.
 
 ## Architecture
 
 - **Next.js + TypeScript** maintains one conversation across chat and voice. A fetch-based SSE stream appends approved sentences as tools finish. The voice adapter uses a WebSocket, 24 kHz PCM, browser voice-activity detection, interim captions and local playback cancellation.
-- **FastAPI** owns an iteration-limited planner, session state and typed tool choices. The live planner uses OpenAI Responses function calling. It sees the legal tools at each stage. The server checks ownership, confirmation expiry, policy version, amount and a unique invoice refund key inside the write transaction. Customer-facing facts come from policy clauses, verified records and receipts.
+- **FastAPI** routes familiar invoice lookups, acknowledgements and explanations using verified records and recent completed turns, with zero model calls on those paths. For unfamiliar phrasing the live planner can classify the request. Policy decisions use a bounded tool loop with OpenAI Responses function calling. Only an explicit confirmation can enter the refund write path, which rechecks ownership, confirmation expiry, policy version, amount and a unique invoice refund key.
 - **Retrieval** splits six versioned support documents at clause boundaries. Each chunk keeps its heading, rule and exceptions together. SQL filters tier, contract and effective date before exact cosine top-three search. This small corpus fits an exact scan. Live retrieval uses 256-dimensional OpenAI embeddings. Fixture retrieval uses a deterministic hashed vector. Their similarity thresholds are independent.
 - **Guardrails** require a supported topic and applicable evidence above threshold. Missing confirmation asks for a next step. Insufficient evidence opens a ticket. This intentionally narrow billing domain makes amounts, denials and completed actions independently checkable. The exact-text renderer trades some expressiveness for auditable replies.
 - **Observability** connects each turn to tool spans, the prompt version, policy scores, model usage, estimated cost and structured server logs. Client timing uses the browser clock. Voice delivery distinguishes completed sentences from interrupted playback. The application stores transcripts and retains no raw microphone recordings.

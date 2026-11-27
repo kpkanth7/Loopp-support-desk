@@ -33,8 +33,12 @@ def audit(events, account, writes, expected_outcome, expected_source):
             seen.append(("identifier", ref in valid_ids))
         for days in re.findall(r"(\d+) calendar days", line):
             seen.append(("policy window", int(days) == source.get("days")))
-        for days in re.findall(r"(\d+) days old", line):
+        for days in re.findall(r"(\d+) days (?:old|ago)", line):
             seen.append(("invoice age", int(days) == age))
+        if "Your latest Loopp renewal was" in line:
+            billed = datetime.fromtimestamp(account["billed"], timezone.utc)
+            date = f"{billed:%B} {billed.day}, {billed.year}"
+            seen.append(("invoice date", f" on {date}." in line))
         if "qualifies for" in line:
             seen.append(("eligibility", expected_outcome == "confirmation"))
         if "falls outside" in line:
@@ -51,7 +55,7 @@ def audit(events, account, writes, expected_outcome, expected_source):
             seen.append(
                 ("empty ledger", not any(r["kind"] == "issue_refund" for r in writes))
             )
-        if "verified workspace has" in line:
+        if "verified workspace has" in line or "Your subscription is on the" in line:
             seen.append(
                 ("account", account["tier"] in line and account["contract"] in line)
             )

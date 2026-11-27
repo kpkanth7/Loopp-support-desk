@@ -23,6 +23,12 @@ const prompts = [
     text: "What subscription plan am I on?",
   },
 ];
+const invoicePrompt = { icon: "▤", title: "Look up charge", text: "When was my last renewal?" };
+const contractPrompts = [
+  { icon: "↶", title: "Review contract refund", text: "Can I get a refund under my contract?" },
+  invoicePrompt,
+  { icon: "◎", title: "Find my case", text: "What is the status of my support case?" },
+];
 let bootstrap: Promise<Workspace> | undefined;
 async function initial() {
   const data = await request<Workspace>("/api/session");
@@ -77,6 +83,12 @@ function Progressive({
 export default function Desk() {
   const [account, setAccount] = useState<Account | null>(null),
     [turns, setTurns] = useState<Turn[]>([]);
+  const [scenarios, setScenarios] = useState<Workspace["scenarios"]>([]);
+  const scenario = scenarios.find(s => s.id === account?.scenario);
+  const suggestions = scenario?.id === "Contract" ? contractPrompts
+    : scenario?.id === "Starter" ? [invoicePrompt, prompts[0], prompts[2]] : [prompts[0], invoicePrompt, prompts[1]];
+  const clearDialog = useRef<HTMLDialogElement>(null);
+  const [clearing, setClearing] = useState(false);
   const [message, setMessage] = useState(""),
     [error, setError] = useState(""),
     [busy, setBusy] = useState(false);
@@ -103,6 +115,8 @@ export default function Desk() {
     input = useRef<HTMLTextAreaElement>(null);
   const accept = useCallback((data: Workspace) => {
     setAccount(data.account);
+    setScenarios(data.scenarios);
+    if (data.account) setTier(data.account.scenario);
     setTurns(data.turns);
     setNeedsCode(data.code_required);
     setPicker(!data.account);
@@ -110,7 +124,7 @@ export default function Desk() {
   }, []);
   useEffect(() => {
     let mounted = true;
-    bootstrap ??= initial();
+    bootstrap ??= initial().finally(() => { bootstrap = undefined; });
     bootstrap
       .then((data) => {
         if (mounted) accept(data);
@@ -226,7 +240,12 @@ export default function Desk() {
         if (!firstSeq) firstSeq = event.seq;
         if (voice.current) {
           const seq = event.seq;
-          voice.current.speak(event.text, (kind) => observe(kind, seq));
+          const generation = voiceGeneration.current;
+          voice.current.speak(event.text, (kind) => {
+            observe(kind, seq);
+            if (generation === voiceGeneration.current)
+              setVoiceState(kind === "speech_started" ? "speaking" : "listening");
+          });
         }
       }
       if (event.type === "turn.done") finished = true;
@@ -268,7 +287,9 @@ export default function Desk() {
           if (generation === voiceGeneration.current)
             setVoiceState("listening");
         },
-        level: setLevel,
+        level: (value) => {
+          if (generation === voiceGeneration.current) setLevel(value);
+        },
         interrupt: () => {
           if (generation === voiceGeneration.current) void interrupt();
         },
@@ -276,7 +297,9 @@ export default function Desk() {
           if (generation === voiceGeneration.current)
             void submitRef.current(text, "voice");
         },
-        caption: setCaption,
+        caption: (value) => {
+          if (generation === voiceGeneration.current) setCaption(value);
+        },
         error: (msg) => {
           if (generation === voiceGeneration.current) {
             stopVoice();
@@ -287,6 +310,7 @@ export default function Desk() {
       if (generation !== voiceGeneration.current) device.stop();
       else voice.current = device;
     } catch (e) {
+      if (generation !== voiceGeneration.current) return;
       stopVoice();
       setError(
         e instanceof Error ? e.message : "Microphone permission is required.",
@@ -299,27 +323,52 @@ export default function Desk() {
       stopVoice();
       await interrupt();
       const data = await request<Workspace>("/api/session", { tier, code });
-      bootstrap = Promise.resolve(data);
       accept(data);
       setPicker(false);
       setPanel(false);
       setChosen(null);
       setCode("");
+      setMessage("");
+      setFault("");
+      rendered.current.clear();
     } catch (e) {
       setError((e as Error).message);
+    }
+  }
+  async function clearChat() {
+    setClearing(true);
+    try {
+      stopVoice();
+      await interrupt();
+      accept(await request<Workspace>("/api/session/clear", {}));
+      setChosen(null);
+      setPanel(false);
+      setMessage("");
+      setError("");
+      setFault("");
+      rendered.current.clear();
+    } catch (e) {
+      setError((e as Error).message);
+    } finally {
+      clearDialog.current?.close();
+      setClearing(false);
+      input.current?.focus();
     }
   }
   const selected = turns.find((t) => t.id === chosen) || turns.at(-1);
   const showTrace = (id?: string) => {
     setChosen(id || turns.at(-1)?.id || null);
     setPanel(true);
-    void request<Workspace>("/api/session").then(data=>{if(data.account)setAccount(data.account);}).catch(()=>{});
+    void request<Workspace>("/api/session")
+      .then(({ account: refreshed }) => {
+        if (refreshed) setAccount(current => current?.invoice === refreshed.invoice ? refreshed : current);
+      }).catch(() => {});
   };
   const openTools = turns
     .at(-1)
     ?.events.filter((e) => e.type === "tool.started");
   return (
-    <div className="shell">
+    <div className="shell" data-scenario={account?.scenario}>
       <header className="top">
         <a className="brand" href="/">
           <Mark />
@@ -348,9 +397,16 @@ export default function Desk() {
               Support desk<span>.</span>
             </h1>
           </div>
+          <div className="deskActions">
+          <button type="button" className="voiceLaunch" aria-pressed={voiceState !== "off"}
+            disabled={!account || clearing} onClick={() => void toggleVoice()}>
+            <span className="micGlyph" aria-hidden="true"><i /></span>
+            {voiceState === "off" ? "Voice mode" : "End voice"}
+          </button>
           <button className="traceButton" onClick={() => showTrace()}>
             <span>≋</span> Turn trace
           </button>
+          </div>
         </div>
         <div className="grid">
           <section className="conversation">
@@ -360,13 +416,27 @@ export default function Desk() {
               </span>
               <div>
                 <strong>Loopp Assistant</strong>
-                <small>Billing support</small>
+                <small>{scenario ? scenario.name + " · " + scenario.id : "Billing support"}</small>
               </div>
               <span className="connected">
                 <i />
                 {busy ? "Working" : "Ready"}
               </span>
+              <button className="clearButton" disabled={!turns.length || busy || clearing} onClick={() => {
+                stopVoice();
+                clearDialog.current?.showModal();
+              }}>Clear chat</button>
             </header>
+            {voiceState !== "off" && (
+              <div className="voiceLive" aria-label="Voice session">
+                <span className="wave" aria-hidden="true">
+                  {[0.35, 0.7, 1, 0.55, 0.8, 0.45, 0.9, 0.6, 0.35].map((v, i) =>
+                    <i key={i} style={{ height: 3 + level * v * 24 }} />)}
+                </span>
+                <strong aria-live="polite">{voiceState === "connecting" ? "Connecting…" : voiceState === "speaking" ? "Speaking" : busy ? "Responding" : "Listening"}</strong>
+                <span>{caption || "Speak naturally. Interrupt to ask a follow-up."}</span>
+              </div>
+            )}
             <div
               className="messages"
               ref={messages}
@@ -386,13 +456,10 @@ export default function Desk() {
                       <em>✓</em>
                     </div>
                   </div>
-                  <h2>How can I help?</h2>
-                  <p>
-                    Check a renewal, find a receipt, or ask about your
-                    subscription.
-                  </p>
+                  <h2>{scenario ? "Hi, " + scenario.name.split(" ")[0] + "." : "How can I help?"}</h2>
+                  <p>{scenario?.intro || "Ask about your renewal, subscription or refund."}</p>
                   <div className="suggestions">
-                    {prompts.map((p) => (
+                    {suggestions.map((p) => (
                       <button
                         key={p.title}
                         disabled={!account}
@@ -478,21 +545,6 @@ export default function Desk() {
                   {error}
                 </p>
               )}
-              {voiceState !== "off" && (
-                <div className="voiceLive">
-                  <span className="wave">
-                    {[0.35, 0.7, 1, 0.55, 0.8, 0.45, 0.9, 0.6, 0.35].map(
-                      (v, i) => (
-                        <i key={i} style={{ height: 3 + level * v * 24 }} />
-                      ),
-                    )}
-                  </span>
-                  {caption ||
-                    (voiceState === "connecting"
-                      ? "Connecting microphone…"
-                      : "Listening · synthesized voice enabled")}
-                </div>
-              )}
               <form
                 className="composer"
                 onSubmit={(e) => {
@@ -521,17 +573,6 @@ export default function Desk() {
                 />
                 <div className="composerControls">
                   <button
-                    type="button"
-                    className={
-                      "voiceButton " + (voiceState !== "off" ? "enabled" : "")
-                    }
-                    disabled={!account}
-                    onClick={() => void toggleVoice()}
-                  >
-                    <span>≋</span>
-                    {voiceState === "off" ? "Voice mode" : "End voice"}
-                  </button>
-                  <button
                     className="send"
                     aria-label="Send message"
                     disabled={!message.trim() || !account || busy}
@@ -551,10 +592,10 @@ export default function Desk() {
               <span className="contextIcon">◎</span>
             </div>
             <div className="persona">
-              <span className="avatar">JD</span>
+              <span className="avatar" aria-hidden="true">{scenario?.name.split(" ").map(n => n[0]).join("") || "·"}</span>
               <div>
-                <strong>Jamie Davis</strong>
-                <small>Demo customer</small>
+                <strong>{scenario?.name || "Select an account"}</strong>
+                <small>{scenario?.workspace || "Demo workspace"}</small>
               </div>
               <button
                 onClick={() => {
@@ -668,16 +709,15 @@ export default function Desk() {
                 </button>
               )}
             </div>
-            <p>Each workspace starts with its own invoice and conversation.</p>
+            <p>Choose a customer to open a fresh billing workspace.</p>
             <label>
               Demo account
               <select value={tier} onChange={(e) => setTier(e.target.value)}>
-                <option>Pro</option>
-                <option>Starter</option>
-                <option>Contract</option>
+                {scenarios.map(s => <option key={s.id} value={s.id}>{s.id} · {s.name}</option>)}
               </select>
             </label>
-            {needsCode && (
+            <p className="scenarioPreview">{scenarios.find(s => s.id === tier)?.intro}</p>
+            {needsCode && !account && (
               <label>
                 Development access code
                 <input
@@ -698,6 +738,14 @@ export default function Desk() {
           </section>
         </div>
       )}
+      <dialog ref={clearDialog} className="clearDialog" aria-labelledby="clearTitle">
+        <h2 id="clearTitle">Clear this chat?</h2>
+        <p>This starts a fresh conversation for {scenario?.name}. Your invoice, receipts and support cases stay on the account. Any pending refund confirmation expires.</p>
+        <div className="dialogActions">
+          <button autoFocus disabled={clearing} onClick={() => clearDialog.current?.close()}>Keep chat</button>
+          <button className="primary" disabled={clearing} onClick={() => void clearChat()}>{clearing ? "Clearing…" : "Clear chat"}</button>
+        </div>
+      </dialog>
     </div>
   );
 }

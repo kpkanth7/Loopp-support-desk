@@ -15,6 +15,7 @@ from pydantic import BaseModel, Field
 from .agent import run
 from .provider import Provider
 from .retrieval import index
+from .scenarios import SCENARIOS, scenario_for
 from .store import Conflict, Limit, Store, digest, session_id
 from .voice import voice_session
 
@@ -90,6 +91,7 @@ def make_app(store=None, provider=None):
             )
         return {
             "voice_micro_usd": voice["total"],
+            "scenario": scenario_for(row),
             "tier": row["tier"],
             "contract": row["contract"],
             "invoice": row["invoice"],
@@ -104,6 +106,17 @@ def make_app(store=None, provider=None):
             secure=bool(os.getenv("VERCEL")) or req.url.scheme == "https",
         )
 
+    def workspace(row):
+        return {
+            "account": info(row) if row else None,
+            "turns": db.history(row["id"]) if row else [],
+            "code_required": bool(os.getenv("REVIEWER_CODE")),
+            "scenarios": [
+                {"id": key, "name": s.name, "workspace": s.workspace, "intro": s.question}
+                for key, s in SCENARIOS.items()
+            ],
+        }
+
     @app.get("/api/session")
     def get_session(req: Request, response:Response):
         token=req.cookies.get("loopp_session","")
@@ -114,25 +127,27 @@ def make_app(store=None, provider=None):
         if row and legacy:
             set_session_cookie(response,req,legacy)
             response.delete_cookie("folio_session")
-        return {
-            "account": info(row) if row else None,
-            "turns": db.history(sid) if row else [],
-            "code_required": bool(os.getenv("REVIEWER_CODE")),
-        }
+        return workspace(row)
 
     @app.post("/api/session")
     def new_session(body: SessionInput, req: Request, response: Response):
         limited("new:" + digest(req.client.host if req.client else "unknown"), 20, 600)
         expected = os.getenv("REVIEWER_CODE", "")
-        if expected and not hmac.compare_digest(expected.encode(), body.code.encode()):
+        if (expected and not hmac.compare_digest(expected.encode(), body.code.encode())
+                and not db.session(session_id(req.cookies.get("loopp_session", "")))):
             raise HTTPException(403, "Enter the development access code to open this workspace.")
         token = db.create(body.tier)
         set_session_cookie(response,req,token)
-        return {
-            "account": info(db.session(session_id(token))),
-            "turns": [],
-            "code_required": bool(expected),
-        }
+        return workspace(db.session(session_id(token)))
+
+    @app.post("/api/session/clear")
+    def clear_chat(req: Request):
+        sid, row = session(req)
+        try:
+            db.clear_chat(sid)
+        except Conflict as exc:
+            raise HTTPException(409, str(exc)) from exc
+        return workspace(row)
 
     @app.post("/api/turn")
     async def turn(body: TurnInput, req: Request):
@@ -194,7 +209,8 @@ def make_app(store=None, provider=None):
         sid, _ = session(req)
         with db.transaction() as tx:
             row = tx.one(
-                "SELECT events,status FROM turns WHERE sid=? AND id=?",
+                """SELECT t.events,t.status FROM turns t JOIN sessions s ON s.id=t.sid
+                WHERE t.sid=? AND t.id=? AND t.created>s.chat_cleared_at""",
                 (sid, str(turn_id)),
             )
         if not row:

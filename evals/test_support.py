@@ -12,6 +12,7 @@ from uuid import uuid4
 from fastapi.testclient import TestClient
 from starlette.websockets import WebSocketDisconnect
 
+from api.dialogue import invoice_line
 from api.tools import eligible
 from api.main import make_app
 from api.provider import Provider
@@ -126,6 +127,67 @@ class SupportTests(unittest.TestCase):
             "turn.failed",
         )
         self.assertEqual(self.ask("Refund my renewal")[-1]["outcome"], "confirmation")
+
+    def test_starter_spoken_followups(self):
+        self.sid = session_id(self.db.create("Starter"))
+        account = self.db.session(self.sid)
+        for question, outcome in (
+            ("Does my latest renewal qualify for a refund?", "denied"),
+            ("Certainly", "acknowledged"),
+            ("When was my last withdrawal?", "payment_scope"),
+            ("When was my last renewal?", "invoice"),
+            ("What does that mean?", "explained"),
+        ):
+            with self.subTest(question=question):
+                events = self.ask(question, mode="voice")
+                self.assertEqual(events[-1]["outcome"], outcome)
+                answer = " ".join(e["text"] for e in events if e["type"]=="answer.delta")
+                if outcome in {"invoice", "explained"}:
+                    self.assertIn(invoice_line(account), answer)
+                    facts = audit(events, account, [], outcome, None)
+                    self.assertIn(("invoice date", True), facts)
+                    self.assertTrue(all(valid for _, valid in facts))
+                if outcome != "denied":
+                    self.assertFalse(any(e["type"] == "model.usage" for e in events))
+                if outcome == "payment_scope":
+                    self.assertIn("bank account", answer)
+        with self.db.transaction() as tx:
+            self.assertEqual(tx.all("SELECT kind FROM actions WHERE sid=?", (self.sid,)), [])
+
+    def test_explanation_and_case_lookup_are_read_only(self):
+        self.sid = session_id(self.db.create("Starter"))
+        self.ask("Check my renewal refund")
+        self.ask("Okay.")
+        explained = self.ask("Why not?")
+        self.assertIn("window has closed", next(e["text"] for e in explained if e["type"]=="answer.delta"))
+        self.assertEqual(self.ask("I want to request a review of this charge.")[-1]["outcome"], "escalated")
+        case = self.ask("What is my case number?")
+        self.assertEqual(case[-1]["outcome"], "case_status")
+        with self.db.transaction() as tx:
+            cases = tx.all("SELECT receipt FROM actions WHERE sid=?", (self.sid,))
+        self.assertEqual(len(cases), 1)
+        self.assertIn(cases[0]["receipt"], next(e["text"] for e in case if e["type"]=="answer.delta"))
+
+    def test_clear_chat_keeps_invoice_and_committed_actions(self):
+        with TestClient(make_app(self.db, self.model)) as client:
+            initial = client.post("/api/session", json={"tier":"Pro"}).json()["account"]
+            self.sid = session_id(client.cookies["loopp_session"])
+            self.ask("Check my renewal refund")
+            self.ask("Yes, please")
+            old_id = self.db.history(self.sid)[-1]["id"]
+            cleared = client.post("/api/session/clear").json()
+            self.assertEqual(cleared["account"]["invoice"], initial["invoice"])
+            self.assertEqual(client.get("/api/session").json()["turns"], [])
+            self.assertEqual(client.get(f"/api/turn/{old_id}/events").status_code, 404)
+            self.assertIsNone(self.db.session(self.sid)["pending"])
+            self.assertEqual(self.ask("Find my receipt")[-1]["outcome"], "receipt")
+            with self.db.transaction() as tx:
+                self.assertEqual(tx.one("SELECT COUNT(*) AS n FROM actions WHERE sid=?", (self.sid,))["n"], 1)
+            self.sid = session_id(self.db.create("Pro"))
+            self.ask("Can I get a refund?")
+            self.assertTrue(self.db.session(self.sid)["pending"])
+            self.db.clear_chat(self.sid)
+            self.assertIsNone(self.db.session(self.sid)["pending"])
 
     def test_concurrent_budget_reservations(self):
         def reserve(_):

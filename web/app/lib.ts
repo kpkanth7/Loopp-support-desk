@@ -1,4 +1,5 @@
 export type Account = {
+  scenario: string;
   tier: string;
   contract: string;
   invoice: string;
@@ -43,6 +44,7 @@ export type Turn = {
 };
 export type Workspace = {
   account: Account | null;
+  scenarios: { id: string; name: string; workspace: string; intro: string }[];
   turns: Turn[];
   code_required: boolean;
 };

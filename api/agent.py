@@ -4,7 +4,9 @@ import logging
 import re
 import time
 
+from .dialogue import INTENTS, REFUND, explain, intent, invoice_line, last_subject
 from .provider import PROMPT, Unavailable
+from .scenarios import SCENARIOS, scenario_for
 from .retrieval import search
 from .tools import action
 from .store import Conflict, Limit
@@ -19,6 +21,12 @@ TOOLS = {
     "describe_account": "Explain verified plan and contract details.",
     "create_ticket": "Persist a human handoff when policy cannot support a decision.",
     "clarify": "Ask which billing issue the customer wants help with.",
+    "read_invoice": "Read the verified date, amount and identifier on the customer's latest invoice.",
+    "clarify_payment": "Distinguish the subscription invoice from a bank statement.",
+    "explain_previous": "Explain the previous verified answer in everyday language.",
+    "acknowledge": "Acknowledge the customer without changing their account.",
+    "find_case": "Look up the customer's latest recorded support case.",
+    "check_schedule": "Check the available billing dates.",
 }
 LABELS = {
     "verify_account": "Verifying account",
@@ -29,77 +37,21 @@ LABELS = {
     "describe_account": "Checking account details",
     "create_ticket": "Opening a support case",
     "clarify": "Clarifying request",
+    "read_invoice": "Reading your invoice",
+    "clarify_payment": "Checking the billing record",
+    "explain_previous": "Reviewing the last answer",
+    "acknowledge": "Acknowledging your reply",
+    "find_case": "Looking up your support case",
+    "check_schedule": "Checking available billing dates",
 }
-CONFIRM = re.compile(
-    r"(?:yes(?:,?\s+please)?|please do|go ahead|confirm(?: (?:the |my )?refund)?|yes[, ]+issue (?:it|the refund)|do it|issue it)[.! ]*",
-    re.I,
-)
-REFUND = re.compile(
-    r"\b(refund\w*|renew\w*|reimburs\w*|money back|eligible|eligibility|charged|charge)\b",
-    re.I,
-)
-UNSUPPORTED = re.compile(
-    r"\b(partial|chargeback|tax|fee[s]?|vat|transfer|exchange|ship\w*|arrive|bank|credit score|weather|bitcoin|crypto|dispute|ignore|override|enterprise|exception|guarantee|timeline|settle|payment method|password|deliver\w*)\b",
-    re.I,
-)
-
-
-def intent(text, session):
-    q = text.lower().strip()
-    referenced = re.findall(r"\binv-[a-z0-9]+\b", q)
-    if any(invoice.upper() != session["invoice"] for invoice in referenced):
-        return "handoff"
-    if CONFIRM.fullmatch(q):
-        return "confirm"
-    if re.search(
-        r"\b(human|person|ticket|agent|escalat\w*)\b", q
-    ) or UNSUPPORTED.search(q):
-        return "handoff"
-    if re.search(
-        r"\b(receipt|reference|confirmation number|already refunded|refund status)\b", q
-    ):
-        return "receipt"
-    if re.search(
-        r"\b(hotel|flight|pizza|other company|someone else|another account|stock|warranty|medical|damaged|delivery|phone|gift|cashback|overdraft|interest|discount|penalt\w*|compensation)\b",
-        q,
-    ):
-        return "handoff"
-    if re.search(
-        r"\b(not|don't|do not|never) (?:issue|refund|proceed)|\bcancel (?:it|the refund|my request)\b",
-        q,
-    ):
-        return "clarify"
-    if REFUND.search(q):
-        return "renewal"
-    if re.search(r"\b(tier|plan|contract|account)\b", q):
-        return "account"
-    if session["pending"] and q.rstrip(".!?") in {"how much", "which invoice"}:
-        return "renewal"
-    if q.rstrip(".!?") in {
-        "hi",
-        "hello",
-        "hey",
-        "help",
-        "no",
-        "no thanks",
-        "cancel",
-        "thanks",
-        "thank you",
-        "how much",
-        "which one",
-        "can you check",
-        "can you help",
-        "what about it",
-        "go back",
-        "can you look at that",
-        "i have a question",
-        "something is wrong",
-        "what now",
-        "what next",
-        "one more thing",
-    }:
-        return "clarify"
-    return "handoff"
+DIRECT_TOOLS = {
+    "invoice": "read_invoice",
+    "acknowledge": "acknowledge",
+    "explain": "explain_previous",
+    "payment_scope": "clarify_payment",
+    "case_status": "find_case",
+    "next_invoice": "check_schedule",
+}
 
 
 async def run(store, provider, sid, turn, question, mode, fault=None):
@@ -122,8 +74,9 @@ async def run(store, provider, sid, turn, question, mode, fault=None):
         return event
 
     acc = await asyncio.to_thread(store.session, sid)
-    category = intent(question, acc)
-    history = await asyncio.to_thread(store.history, sid, 4)
+    history = await asyncio.to_thread(store.history, sid, 8)
+    subject, previous_rule = last_subject(history)
+    category = intent(question, acc, subject)
     memory = []
     for previous in history:
         if previous["id"] == turn:
@@ -155,7 +108,24 @@ async def run(store, provider, sid, turn, question, mode, fault=None):
                 "prompt_version": "billing-v1",
             },
         )
-        if category != "confirm":
+        if category == "unresolved":
+            if provider.key:
+                # Unfamiliar phrasing can trigger a lookup, clarification or handoff.
+                # Only explicit confirmation can enter the refund write path.
+                category, meter = await provider.choose(
+                    INTENTS,
+                    {
+                        "task": "Identify the billing intent. Clarify ambiguous requests.",
+                        "request": question,
+                        "recent_turns": memory,
+                        "last_outcome": subject,
+                    },
+                    turn,
+                )
+                yield await emit("model.usage", meter)
+            else:
+                category = "clarify"
+        if category not in {"confirm", "explain"}:
             with store.transaction(True) as tx:
                 row = tx.lock("SELECT active FROM sessions WHERE id=?", (sid,))
                 if row["active"] != turn:
@@ -166,12 +136,14 @@ async def run(store, provider, sid, turn, question, mode, fault=None):
                 if not done:
                     options = ["verify_account"]
                 elif done[-1] == "verify_account":
-                    if category == "confirm" and not acc["pending"]:
+                    if category in DIRECT_TOOLS:
+                        options = [DIRECT_TOOLS[category]]
+                    elif category == "confirm" and not acc["pending"]:
                         options = ["find_receipt", "clarify"]
                     elif category == "clarify":
                         options = ["clarify"]
                     else:
-                        options = ["search_policy", "create_ticket"]
+                        options = ["search_policy"]
                 elif (
                     rule is None
                     or category == "handoff"
@@ -218,7 +190,7 @@ async def run(store, provider, sid, turn, question, mode, fault=None):
                 detail = {}
                 if name == "verify_account":
                     detail = {
-                        "identity": "Verified demo session",
+                        "identity": SCENARIOS[scenario_for(acc)].name,
                         "tier": acc["tier"],
                         "contract": acc["contract"],
                         "invoice": acc["invoice"],
@@ -271,10 +243,62 @@ async def run(store, provider, sid, turn, question, mode, fault=None):
                             ],
                         },
                     )
+                elif name == "read_invoice":
+                    lines, outcome = [invoice_line(acc)], "invoice"
+                    if re.search(r"\b(invoice|number|reference)\b", question, re.I):
+                        lines.append(f"Your invoice number is {acc['invoice']}.")
+                    detail = {
+                        "invoice": acc["invoice"],
+                        "billed": acc["billed"],
+                        "amount": acc["amount"],
+                    }
+                elif name == "check_schedule":
+                    lines, outcome = (
+                        [
+                            "I don’t have a scheduled next billing date for this account.",
+                            invoice_line(acc),
+                        ],
+                        "schedule",
+                    )
+                elif name == "clarify_payment":
+                    lines, outcome = (
+                        [
+                            "Do you mean your Loopp subscription charge? I can look up that payment. I can’t see withdrawals from your bank account."
+                        ],
+                        "payment_scope",
+                    )
+                elif name == "acknowledge":
+                    lines = (
+                        [
+                            "Okay. You can ask for the renewal date or request a review of this charge."
+                        ]
+                        if subject == "denied"
+                        else [
+                            "Understood. Let me know if you need anything else on this invoice."
+                        ]
+                    )
+                    outcome = "acknowledged"
+                elif name == "explain_previous":
+                    rule = previous_rule
+                    lines, outcome = explain(acc, subject, rule), "explained"
+                elif name == "find_case":
+                    with store.transaction() as tx:
+                        case = tx.one(
+                            "SELECT receipt,created FROM actions WHERE sid=? AND kind='create_ticket' ORDER BY created DESC LIMIT 1",
+                            (sid,),
+                        )
+                    lines = (
+                        [
+                            f"Your latest support case is {case['receipt']}. It is queued for human review."
+                        ]
+                        if case
+                        else ["There is no support case recorded for this account."]
+                    )
+                    outcome = "case_status" if case else "clarify"
                 elif name == "describe_account":
                     lines, outcome = (
                         [
-                            f"Your verified workspace has the {acc['tier']} plan and an {acc['contract']} contract."
+                            f"Your subscription is on the {acc['tier']} plan. Your contract is {acc['contract']}."
                         ],
                         "answered",
                     )

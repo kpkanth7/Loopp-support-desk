@@ -11,6 +11,8 @@ from contextlib import contextmanager
 from pathlib import Path
 from urllib.parse import urlsplit
 
+from .scenarios import SCENARIOS
+
 ROOT = Path(__file__).resolve().parent
 LOCAL = ROOT.parent / ".local" / "loopp-support-desk.sqlite3"
 
@@ -102,6 +104,10 @@ class Store:
                             "VECTOR_TYPE", "vector(256)" if tx.postgres else "TEXT"
                         )
                     )
+            if tx.postgres:
+                tx.run("ALTER TABLE sessions ADD COLUMN IF NOT EXISTS chat_cleared_at DOUBLE PRECISION NOT NULL DEFAULT 0")
+            elif "chat_cleared_at" not in {r["name"] for r in tx.all("PRAGMA table_info(sessions)")}:
+                tx.run("ALTER TABLE sessions ADD COLUMN chat_cleared_at DOUBLE PRECISION NOT NULL DEFAULT 0")
             for pool, cap in (("development", 1_000_000), ("reviewers", 0)):
                 tx.run(
                     "INSERT INTO budgets VALUES(?, ?, 0) ON CONFLICT DO NOTHING",
@@ -149,6 +155,7 @@ class Store:
                 raise Limit("Too many requests. Try again in a minute.")
 
     def create(self, tier):
+        scenario = SCENARIOS[tier]
         token = secrets.token_urlsafe(32)
         sid = session_id(token)
         now = time.time()
@@ -160,8 +167,8 @@ class Store:
                     "Pro" if tier == "Contract" else tier,
                     "negotiated" if tier == "Contract" else "active",
                     "INV-" + secrets.token_hex(3).upper(),
-                    2400,
-                    int(now) - 5 * 86400,
+                    scenario.amount,
+                    int(now) - scenario.days_ago * 86400,
                     now,
                 ),
             )
@@ -172,9 +179,9 @@ class Store:
             return tx.one("SELECT * FROM sessions WHERE id=?", (sid,))
 
     def begin(self, sid, turn, text, mode):
-        now = time.time()
         with self.transaction(True) as tx:
             session = tx.lock("SELECT * FROM sessions WHERE id=?", (sid,))
+            now = time.time()
             existing = tx.one("SELECT * FROM turns WHERE sid=? AND id=?", (sid, turn))
             if session["active"] and session["lease"] > now:
                 raise Conflict("A turn is still running. Try again shortly.")
@@ -184,6 +191,8 @@ class Store:
                     (sid, session["active"]),
                 )
             if existing:
+                if existing["created"] <= session["chat_cleared_at"]:
+                    raise Conflict("This turn belongs to a cleared conversation.")
                 if existing["question"] != text or existing["mode"] != mode:
                     raise Conflict("That turn ID already belongs to another message.")
                 if existing["status"] == "running":
@@ -226,12 +235,26 @@ class Store:
                 return True
         return False
 
+    def clear_chat(self, sid):
+        with self.transaction(True) as tx:
+            session = tx.lock("SELECT active,lease FROM sessions WHERE id=?", (sid,))
+            now = time.time()
+            if session["active"] and session["lease"] > now:
+                raise Conflict("Wait for the current reply to finish before clearing chat.")
+            tx.run(
+                "UPDATE sessions SET chat_cleared_at=?,pending=NULL,expires=0 WHERE id=?",
+                (now, sid),
+            )
+
     def history(self, sid, limit=24):
         with self.transaction() as tx:
             rows = tx.all(
-                "SELECT * FROM turns WHERE sid=? ORDER BY created DESC LIMIT ?",
+                """SELECT t.* FROM turns t JOIN sessions s ON s.id=t.sid
+                WHERE t.sid=? AND t.created>s.chat_cleared_at ORDER BY t.created DESC LIMIT ?""",
                 (sid, limit),
             )
+            if not rows:
+                return []
             signals = tx.all(
                 """SELECT turn,kind,seq,ms FROM observations WHERE sid=? AND turn IN
                 (SELECT id FROM turns WHERE sid=? ORDER BY created DESC LIMIT ?) ORDER BY ms""",

@@ -390,21 +390,33 @@ h1 span {
   font-size: 14px;
   line-height: 1.5;
 }
-.voiceButton {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  font-size: 12px;
-  padding: 5px 9px;
-  background: white;
+.deskActions, .dialogActions { display: flex; align-items: center; gap: 8px; }
+.voiceLaunch {
+  display: inline-flex; align-items: center; gap: 9px; min-height: 43px;
+  padding: 10px 16px; border-color: #483694; background: var(--violet);
+  color: white; font-size: 14px; font-weight: 650;
 }
-.voiceButton span {
-  color: var(--violet);
-  font-size: 16px;
-}
-.voiceButton.enabled {
-  background: var(--soft);
-}
+.voiceLaunch[aria-pressed="true"] { background: #304f46; border-color: #304f46; }
+.micGlyph { position: relative; display: inline-block; width: 15px; height: 19px; }
+.micGlyph i { position: absolute; left: 5px; top: 0; width: 6px; height: 12px; border-radius: 4px; background: currentColor; }
+.micGlyph::before { content: ""; position: absolute; top: 7px; left: 1px; width: 10px; height: 7px; border: 2px solid currentColor; border-top: 0; border-radius: 0 0 8px 8px; }
+.micGlyph::after { content: ""; position: absolute; bottom: 0; left: 7px; width: 2px; height: 4px; background: currentColor; }
+.clearButton { font-size: 12px; padding: 6px 9px; }
+.clearDialog { max-width: min(25rem, 91vw); color: var(--ink); padding: 24px; border: 1px solid var(--line); border-radius: 14px; }
+.clearDialog::backdrop { background: #23213766; }
+.clearDialog h2 { margin-bottom: 10px; }
+.clearDialog p { line-height: 1.5; color: var(--muted); }
+.dialogActions { justify-content: flex-end; }
+.dialogActions button { padding: 9px 12px; margin: 0; }
+.composer { display: flex; align-items: flex-end; gap: 10px; }
+.composer textarea { flex: 1; }
+.modal .scenarioPreview { color: var(--ink); margin: 10px 0; }
+.shell[data-scenario="Starter"] .avatar, .shell[data-scenario="Starter"] .planTag { background: #f8e5c5; color: #704712; }
+.shell[data-scenario="Starter"] .invoice { background: #fff7e9; border-color: #e7d5b4; }
+.shell[data-scenario="Starter"] .invoice > strong { color: #6f4b18; }
+.shell[data-scenario="Contract"] .avatar, .shell[data-scenario="Contract"] .planTag { background: #d8eaf3; color: #245470; }
+.shell[data-scenario="Contract"] .invoice { background: #eaf3f7; border-color: #bfd7e1; }
+.shell[data-scenario="Contract"] .invoice > strong { color: #204f65; }
 .send,
 .primary {
   background: var(--violet);
@@ -642,7 +654,10 @@ pre {
   gap: 10px;
   color: #514584;
   font-size: 12px;
-  margin-bottom: 8px;
+  margin: 0;
+  padding: 9px 20px;
+  background: var(--soft);
+  border-bottom: 1px solid var(--line);
 }
 .wave {
   height: 25px;
@@ -846,6 +861,10 @@ pre {
   }
 }
 @media (max-width: 690px) {
+  .pageHeading { flex-wrap: wrap; gap: 12px; }
+  .deskActions { flex-wrap: wrap; }
+  .voiceLaunch { padding: 8px 12px; }
+  .voiceLive { padding: 8px 12px; }
   .top {
     height: 56px;
     gap: 12px;
