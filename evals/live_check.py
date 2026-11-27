@@ -5,7 +5,7 @@ import json
 
 from api.provider import Provider
 from api.retrieval import index
-from api.store import Store, digest
+from api.store import Store, session_id
 from evals.run import turn
 
 
@@ -22,7 +22,7 @@ async def check():
         ("Starter", "Can you refund the renewal?", "denied"),
         ("Pro", "Can you waive this international chargeback fee?", "escalated"),
     ):
-        sid = digest(db.create(tier))
+        sid = session_id(db.create(tier))
         events = await turn(db, provider, sid, question)
         print(
             json.dumps(

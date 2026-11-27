@@ -1,19 +1,22 @@
 import asyncio
 import json
+import os
 import tempfile
 import time
 import unittest
+from unittest.mock import patch
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from uuid import uuid4
 
 from fastapi.testclient import TestClient
+from starlette.websockets import WebSocketDisconnect
 
 from api.tools import eligible
 from api.main import make_app
 from api.provider import Provider
 from api.retrieval import CATALOG, index
-from api.store import Conflict, Limit, Store, digest
+from api.store import Conflict, Limit, Store, session_id
 from evals.run import turn
 from evals.grounding import audit
 
@@ -47,7 +50,7 @@ class SupportTests(unittest.TestCase):
         ):
             observations = []
             for mode in ("chat", "voice"):
-                sid = digest(self.db.create(tier))
+                sid = session_id(self.db.create(tier))
                 events = asyncio.run(turn(self.db, self.model, sid, query, mode))
                 observations.append(
                     (
@@ -68,7 +71,7 @@ class SupportTests(unittest.TestCase):
         self.db.initialize()
         self.model = Provider(self.db, key="")
         asyncio.run(index(self.db, self.model))
-        self.sid = digest(self.db.create("Pro"))
+        self.sid = session_id(self.db.create("Pro"))
 
     def ask(self, text, mode="chat", fault=None):
         return asyncio.run(turn(self.db, self.model, self.sid, text, mode, fault))
@@ -141,6 +144,44 @@ class SupportTests(unittest.TestCase):
                 tx.one("SELECT used FROM budgets WHERE pool='development'")["used"],
                 50000,
             )
+
+    def test_private_development_and_public_budget(self):
+        with patch.dict(os.environ, {"VERCEL_ENV": "development", "REVIEWER_CODE": ""}):
+            self.assertEqual(Provider(self.db).pool, "development")
+        with patch.dict(os.environ, {"VERCEL_ENV": "production", "REVIEWER_CODE": ""}):
+            public = Provider(self.db, key="test")
+            self.assertEqual(public.pool, "reviewers")
+            old_cookie = self.db.create("Pro")
+            with patch("api.provider.httpx.AsyncClient") as transport:
+                with self.assertRaises(Limit):
+                    asyncio.run(public.embed(["refund"], "blocked"))
+                transport.assert_not_called()
+
+            with patch.dict(os.environ, {"REVIEWER_CODE": "dev-test"}):
+                private = Provider(self.db, key="test")
+                self.assertEqual(private.pool, "development")
+                with TestClient(make_app(self.db, private)) as client:
+                    client.cookies.set("loopp_session", old_cookie)
+                    self.assertIsNone(client.get("/api/session").json()["account"])
+                    self.assertEqual(client.post("/api/session", json={}).status_code, 403)
+                    turn = {"id": str(uuid4()), "text": "hello"}
+                    self.assertEqual(client.post("/api/turn", json=turn).status_code, 401)
+                    with self.assertRaises(WebSocketDisconnect):
+                        with client.websocket_connect("/api/voice", headers={"Origin": "https://testserver"}):
+                            self.fail("A public session opened private voice")
+                    client.cookies.clear()
+                    self.assertEqual(client.post("/api/session", json={"code": "dev-test"}).status_code, 200)
+                    self.assertEqual(client.get("/api/session").json()["account"]["tier"], "Pro")
+
+        with self.db.transaction(True) as tx:
+            tx.run("UPDATE budgets SET cap=1000000 WHERE pool='reviewers'")
+        self.db.reserve("reviewers", 1_000_000, "responses", "launch")
+        with self.assertRaises(Limit):
+            self.db.reserve("reviewers", 1, "transcription", "over")
+        with self.db.transaction(True) as tx:
+            tx.run("UPDATE budgets SET cap=3000000 WHERE pool='reviewers'")
+        with self.assertRaises(Limit):
+            self.db.reserve("reviewers", 1_000_001, "responses", "above ceiling")
 
     def test_one_active_turn_and_replay(self):
         uid = str(uuid4())

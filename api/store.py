@@ -1,6 +1,7 @@
 """Short transactions shared by the local and hosted runtimes."""
 
 import hashlib
+import hmac
 import json
 import os
 import secrets
@@ -101,17 +102,20 @@ class Store:
                             "VECTOR_TYPE", "vector(256)" if tx.postgres else "TEXT"
                         )
                     )
-            for pool, cap in (("development", 1_000_000), ("reviewers", 3_000_000)):
+            for pool, cap in (("development", 1_000_000), ("reviewers", 0)):
                 tx.run(
                     "INSERT INTO budgets VALUES(?, ?, 0) ON CONFLICT DO NOTHING",
                     (pool, cap),
                 )
 
     def reserve(self, pool, amount, kind, trace):
+        if amount <= 0:
+            raise ValueError("A reservation must be positive.")
         key = secrets.token_hex(12)
         with self.transaction(True) as tx:
             updated = tx.run(
-                "UPDATE budgets SET used=used+? WHERE pool=? AND used+?<=cap",
+                """UPDATE budgets SET used=used+? WHERE pool=? AND used+?<=
+                CASE WHEN pool='reviewers' AND cap>2000000 THEN 2000000 ELSE cap END""",
                 (amount, pool, amount),
             )
             if updated.rowcount != 1:
@@ -146,7 +150,7 @@ class Store:
 
     def create(self, tier):
         token = secrets.token_urlsafe(32)
-        sid = digest(token)
+        sid = session_id(token)
         now = time.time()
         with self.transaction(True) as tx:
             tx.run(
@@ -242,3 +246,11 @@ class Store:
 
 def digest(text):
     return hashlib.sha256(text.encode()).hexdigest()
+
+
+def session_id(token):
+    # A cookie issued to a public visitor cannot authorize private development usage.
+    code = os.getenv("REVIEWER_CODE")
+    if code:
+        return hmac.new(code.encode(), token.encode(), hashlib.sha256).hexdigest()
+    return digest(token)

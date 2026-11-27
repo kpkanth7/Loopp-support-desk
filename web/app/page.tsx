@@ -679,7 +679,7 @@ export default function Desk() {
             </label>
             {needsCode && (
               <label>
-                Reviewer code
+                Development access code
                 <input
                   type="password"
                   value={code}

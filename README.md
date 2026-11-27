@@ -2,7 +2,7 @@
 
 Loopp Support Desk is a customer-support assessment built around a $24 renewal. Ask whether it qualifies for a refund, confirm by voice and look up the receipt in chat. Switching from Pro to Starter opens an isolated workspace with the same invoice age and a different applicable policy. All accounts and financial actions are fictional.
 
-**[Open the live demo](https://loopp-support-desk.vercel.app)** and select **Check a refund**. Your browser opens its own Pro demo account. You can switch to Starter to compare policies or enable the microphone to continue by voice.
+The [hosted desk](https://loopp-support-desk.vercel.app) currently requires a private development access code. For local testing, follow the setup below. Once the public demo launches, opening the same link will start a Pro workspace. Select **Check a refund** to try it.
 
 ## Run locally
 
@@ -65,6 +65,8 @@ The 60 fixtures exercise the guardrails with a deterministic planner. Four live 
 
 ## Hosting and spend
 
-The Vercel configuration routes the frontend and FastAPI service under one origin. The public demo uses a dedicated Postgres project with pgvector, a private schema and a restricted database login. For a new deployment, initialize the schema and live index once, then configure `DATABASE_URL`, `OPENAI_API_KEY` and `OPERATOR_TOKEN` on the server. Leave `REVIEWER_CODE` unset for direct access. The API rate-limits workspace creation, chat turns and voice sessions. [Vercel Services](https://vercel.com/docs/services) and [Supabase pgvector](https://supabase.com/docs/guides/ai/vector-columns).
+The Vercel configuration routes the frontend and FastAPI service under one origin. The demo uses a dedicated Postgres project with pgvector, a private schema and a restricted database login. Configure `DATABASE_URL`, `OPENAI_API_KEY` and `OPERATOR_TOKEN` on the server. During private development, set `REVIEWER_CODE` on Vercel. It gates workspace creation and isolates private sessions from previously issued public cookies. The API rate-limits workspace creation, chat turns and voice sessions. [Vercel Services](https://vercel.com/docs/services) and [Supabase pgvector](https://supabase.com/docs/guides/ai/vector-columns).
 
-The development pool admits at most $1 of estimated and reserved usage. Production admits $3, with $1 headroom under the $5 assessment budget. Keep one durable ledger per pool across redeployments. Avoid activating a fresh development pool after already using the local allowance. Unknown charges stay reserved. The operator screen shows used or reserved funds, and the voice meter estimates the cost of connection time. OpenAI billing is the source of truth for actual charges.
+Before each paid model or embedding request, the backend atomically reserves its estimated maximum cost in the database. Chat uses reported tokens to settle the reservation. Voice reserves $0.034 before connecting and reconciles a time-based estimate when the socket closes. An uncertain charge stays reserved. If the next reservation would exceed the allowance, the app refuses the call before contacting OpenAI. The Operations page shows settled and reserved usage together. OpenAI billing is authoritative for the invoice.
+
+Local calls and code-protected hosted calls use the development pool. This installation divides its $1 development allowance equally between its two databases. Code-free hosted access uses a separate, lifetime public pool, initially $0. At the owner's explicit launch, set that pool to $1 in the existing hosted ledger and remove the development code from the public deployment. Redeploying or opening another workspace does not reset the balance. The backend also limits public reservations to a cumulative $2 if an administrator configures a higher allowance.

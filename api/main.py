@@ -15,7 +15,7 @@ from pydantic import BaseModel, Field
 from .agent import run
 from .provider import Provider
 from .retrieval import index
-from .store import Conflict, Limit, Store, digest
+from .store import Conflict, Limit, Store, digest, session_id
 from .voice import voice_session
 
 logging.getLogger("uvicorn.error.loopp").setLevel(logging.INFO)
@@ -67,7 +67,7 @@ def make_app(store=None, provider=None):
         return response
 
     def session(req):
-        sid = digest(req.cookies.get("loopp_session", ""))
+        sid = session_id(req.cookies.get("loopp_session", ""))
         row = db.session(sid)
         if not row:
             raise HTTPException(401, "Open a demo workspace to continue.")
@@ -109,7 +109,7 @@ def make_app(store=None, provider=None):
         token=req.cookies.get("loopp_session","")
         # Preserve sessions created before the local prototype was renamed.
         legacy=req.cookies.get("folio_session","") if not token else ""
-        sid = digest(token or legacy)
+        sid = session_id(token or legacy)
         row = db.session(sid)
         if row and legacy:
             set_session_cookie(response,req,legacy)
@@ -125,11 +125,11 @@ def make_app(store=None, provider=None):
         limited("new:" + digest(req.client.host if req.client else "unknown"), 20, 600)
         expected = os.getenv("REVIEWER_CODE", "")
         if expected and not hmac.compare_digest(expected.encode(), body.code.encode()):
-            raise HTTPException(403, "Enter the reviewer code to open this workspace.")
+            raise HTTPException(403, "Enter the development access code to open this workspace.")
         token = db.create(body.tier)
         set_session_cookie(response,req,token)
         return {
-            "account": info(db.session(digest(token))),
+            "account": info(db.session(session_id(token))),
             "turns": [],
             "code_required": bool(expected),
         }

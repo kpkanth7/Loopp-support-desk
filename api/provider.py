@@ -25,11 +25,11 @@ class Provider:
     def __init__(self, store, key=None):
         self.store = store
         self.key = os.environ.get("OPENAI_API_KEY", "") if key is None else key
-        self.pool = (
-            "reviewers"
-            if os.environ.get("VERCEL_ENV") == "production"
-            else "development"
+        environment = os.getenv(
+            "VERCEL_ENV", "production" if os.getenv("VERCEL") else "development"
         )
+        public_host = environment != "development" and not os.getenv("REVIEWER_CODE")
+        self.pool = "reviewers" if public_host else "development"
 
     async def post(self, path, payload, trace, cap, usage_cost):
         if not self.key:
@@ -99,6 +99,7 @@ class Provider:
             "tool_choice": "required",
             "parallel_tool_calls": False,
             "max_output_tokens": 256,
+            "service_tier": "default",
             "store": False,
         }
         # Bound short-context input by serialized byte length plus protocol overhead.

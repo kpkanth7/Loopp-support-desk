@@ -8,7 +8,7 @@ from pathlib import Path
 from api.agent import intent
 from api.provider import Provider
 from api.retrieval import index, search
-from api.store import Store, digest
+from api.store import Store, session_id
 
 
 async def sweep(db):
@@ -20,7 +20,7 @@ async def sweep(db):
         "development"
     ]
     for _, tier, _, expected, questions in families:
-        acc = db.session(digest(db.create(tier)))
+        acc = db.session(session_id(db.create(tier)))
         for q in questions:
             topic = intent(q, acc)
             if topic == "clarify":

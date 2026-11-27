@@ -10,7 +10,7 @@ from starlette.websockets import WebSocketDisconnect
 from websockets.asyncio.client import connect
 
 from .provider import TRANSCRIBE
-from .store import Limit, digest
+from .store import Limit, session_id
 
 
 def same_origin(ws):
@@ -26,7 +26,7 @@ def same_origin(ws):
 
 
 async def voice_session(ws: WebSocket, store, provider):
-    sid = digest(ws.cookies.get("loopp_session", ""))
+    sid = session_id(ws.cookies.get("loopp_session", ""))
     if not same_origin(ws) or not provider.key or not store.session(sid):
         await ws.close(code=1008)
         return

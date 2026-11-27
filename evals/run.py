@@ -10,7 +10,7 @@ from uuid import uuid4
 from api.agent import run
 from api.provider import Provider
 from api.retrieval import index
-from api.store import Store, digest
+from api.store import Store, session_id
 from evals.grounding import audit
 
 
@@ -30,7 +30,7 @@ async def evaluate(db):
         counts = Counter()
         for family, tier, target, source, questions in families:
             for question in questions:
-                sid = digest(db.create(tier))
+                sid = session_id(db.create(tier))
                 if family == "invoice_limits":
                     with db.transaction(True) as tx:
                         tx.run("UPDATE sessions SET amount=5001 WHERE id=?", (sid,))
