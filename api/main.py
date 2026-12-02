@@ -13,10 +13,11 @@ from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
 from .agent import run
-from .provider import Provider
-from .retrieval import index
-from .scenarios import SCENARIOS, scenario_for
-from .store import Conflict, Limit, Store, digest, session_id
+from .provider import Provider, Unavailable
+from .retrieval import index, renewal_policy
+from .scenarios import SCENARIOS, scenario_for, workspace_capabilities
+from .speech import AUDIO_ERROR, VOICES, AzureSpeech
+from .store import Conflict, Limit, RateLimit, Store, digest, session_id
 from .voice import voice_session
 
 logging.getLogger("uvicorn.error.loopp").setLevel(logging.INFO)
@@ -32,6 +33,7 @@ class TurnInput(BaseModel):
     text: str = Field(min_length=1, max_length=1000)
     mode: Literal["chat", "voice"] = "chat"
     fault: Literal["search_timeout", "after_commit"] | None = None
+    confirmation: UUID | None = None
 
 
 class Observation(BaseModel):
@@ -46,9 +48,14 @@ class Observation(BaseModel):
     ms: int = Field(ge=0, le=600000)
 
 
-def make_app(store=None, provider=None):
+class SpeechInput(BaseModel):
+    voice: Literal["jenny", "ryan"] = "jenny"
+
+
+def make_app(store=None, provider=None, speech=None):
     db = store or Store()
     llm = provider or Provider(db)
+    tts = speech or AzureSpeech()
 
     @asynccontextmanager
     async def lifespan(_):
@@ -77,12 +84,13 @@ def make_app(store=None, provider=None):
     def limited(key, limit, window=60):
         try:
             db.rate(key, limit, window)
-        except Limit as exc:
+        except RateLimit as exc:
             raise HTTPException(
-                429, str(exc), headers={"Retry-After": str(window)}
+                429, str(exc), headers={"Retry-After": str(exc.retry_after)}
             ) from exc
 
     def info(row):
+        rule = renewal_policy(row["tier"], row["contract"], row["billed"])
         with db.transaction() as tx:
             voice = tx.one(
                 """SELECT COALESCE(SUM(amount),0) AS total FROM usage
@@ -94,10 +102,19 @@ def make_app(store=None, provider=None):
             "scenario": scenario_for(row),
             "tier": row["tier"],
             "contract": row["contract"],
+            "capabilities": workspace_capabilities(row),
+            "refund_policy": {
+                "days": rule.get("days"),
+                "cap": rule.get("cap"),
+            } if rule else None,
             "invoice": row["invoice"],
             "amount": row["amount"],
             "billed": row["billed"],
             "engine": "openai" if llm.key else "fixture",
+            "speech_voices": [
+                {"id": voice, "name": profile["name"], "accent": profile["accent"]}
+                for voice, profile in VOICES.items()
+            ] if tts.configured else [],
         }
 
     def set_session_cookie(response, req, token):
@@ -155,6 +172,8 @@ def make_app(store=None, provider=None):
         text = body.text.strip()
         if not text:
             raise HTTPException(422, "Enter a message.")
+        if body.confirmation and not llm.key:
+            raise HTTPException(422, "Confirm this offer in a message.")
         uid = str(body.id)
         try:
             await asyncio.to_thread(limited, "turn:" + sid, 5)
@@ -178,7 +197,10 @@ def make_app(store=None, provider=None):
                     )
                 return
             try:
-                async for e in run(db, llm, sid, uid, text, body.mode, body.fault):
+                async for e in run(
+                    db, llm, sid, uid, text, body.mode, body.fault,
+                    confirmation=str(body.confirmation) if body.confirmation else None,
+                ):
                     yield frame(e)
             except Exception:
                 logging.getLogger("uvicorn.error.loopp").exception(
@@ -224,6 +246,41 @@ def make_app(store=None, provider=None):
     async def voice(ws: WebSocket):
         await voice_session(ws, db, llm)
 
+    @app.post("/api/turn/{turn_id}/speech")
+    async def speech_reply(turn_id: UUID, body: SpeechInput, req: Request):
+        sid, _ = await asyncio.to_thread(session, req)
+        if not tts.configured:
+            raise HTTPException(503, AUDIO_ERROR)
+
+        def verified_reply():
+            with db.transaction() as tx:
+                return tx.one(
+                    """SELECT t.events FROM turns t JOIN sessions s ON s.id=t.sid
+                    WHERE t.sid=? AND t.id=? AND t.created>s.chat_cleared_at AND t.status='done'""",
+                    (sid, str(turn_id)),
+                )
+
+        row = await asyncio.to_thread(verified_reply)
+        if not row:
+            raise HTTPException(404, "Completed reply not found.")
+        text = " ".join(e["text"] for e in json.loads(row["events"]) if e["type"] == "answer.delta").strip()
+        if not text or len(text) > 2000:
+            raise HTTPException(422, "This reply is unavailable for playback.")
+        await asyncio.to_thread(limited, "speech:" + sid, 5)
+        await asyncio.to_thread(limited, "speech:azure", 15)
+        try:
+            audio = await tts.render(
+                db, llm.pool, sid + ":" + str(turn_id), body.voice, text,
+                assertion=req.headers.get("x-vercel-oidc-token"),
+            )
+        except Limit as exc:
+            raise HTTPException(429, str(exc)) from exc
+        except Conflict as exc:
+            raise HTTPException(409, str(exc)) from exc
+        except Unavailable as exc:
+            raise HTTPException(503, str(exc)) from exc
+        return Response(audio, media_type="audio/mpeg")
+
     @app.post("/api/turn/{turn_id}/observations")
     def observe(turn_id: UUID, body: Observation, req: Request):
         sid, _ = session(req)
@@ -256,6 +313,11 @@ def make_app(store=None, provider=None):
                 "SELECT id,mode,created,status,events FROM turns ORDER BY created DESC LIMIT 100"
             )
             budgets = tx.all("SELECT * FROM budgets ORDER BY pool")
+            now = time.time()
+            speech_budgets = [
+                window for budget in budgets
+                for window in db.speech_windows(tx, budget["pool"], budget["cap"] > 0, now)
+            ]
         traces = []
         for row in rows:
             events = json.loads(row.pop("events"))
@@ -281,6 +343,12 @@ def make_app(store=None, provider=None):
             for b in budgets
             if b["cap"] > 0 and b["used"] >= b["cap"] * 0.8
         ]
+        if tts.configured:
+            alerts.extend(
+                f"{w['pool']} speech {w['window']} allowance at or above 80%"
+                for w in speech_budgets
+                if w["cap"] > 0 and (w["used"] + w["reserved"]) * 5 >= w["cap"] * 4
+            )
         if (
             sum(
                 r["status"] == "failed" and r["created"] >= time.time() - 300
@@ -289,7 +357,8 @@ def make_app(store=None, provider=None):
             >= 3
         ):
             alerts.append("Three or more turns failed in the last five minutes.")
-        return {"traces": traces, "budgets": budgets, "alerts": alerts}
+        return {"traces": traces, "budgets": budgets, "speech_budgets": speech_budgets,
+                "speech_configured": tts.configured, "alerts": alerts}
 
     return app
 

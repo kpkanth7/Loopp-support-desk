@@ -12,6 +12,7 @@ export function Trace({ turn, voiceCost, close }: { turn?: Turn; voiceCost:numbe
   );
   const cost = usage.reduce((s, e) => s + (e.micro_usd || 0), 0);
   const evidence = events.find((e) => e.type === "evidence.checked");
+  const decision = events.find((e) => e.type === "decision.checked");
   const prompt = events.find((e) => e.prompt);
   return (
     <aside className="tracePanel" aria-label="Turn trace">
@@ -92,15 +93,21 @@ export function Trace({ turn, voiceCost, close }: { turn?: Turn; voiceCost:numbe
               ))}
             </section>
           )}
+          {decision?.reason && (
+            <section>
+              <h3>Decision</h3>
+              <p>{decision.reason}</p>
+            </section>
+          )}
           {prompt && (
             <details>
-              <summary>System prompt · billing-v1</summary>
+              <summary>System prompt{prompt.prompt_version ? ` · ${prompt.prompt_version}` : ""}</summary>
               <p>{prompt.prompt}</p>
             </details>
           )}
           {usage.map((e, i) => (
             <details key={i}>
-              <summary>{e.model} usage</summary>
+              <summary>{e.model} usage{e.label ? ` · ${e.label}` : ""}</summary>
               <pre>{JSON.stringify(e.usage, null, 2)}</pre>
             </details>
           ))}

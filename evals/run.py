@@ -14,10 +14,10 @@ from api.store import Store, session_id
 from evals.grounding import audit
 
 
-async def turn(db, provider, sid, question, mode="chat", fault=None):
+async def turn(db, provider, sid, question, mode="chat", fault=None, *, confirmation=None):
     uid = str(uuid4())
     db.begin(sid, uid, question, mode)
-    return [e async for e in run(db, provider, sid, uid, question, mode, fault)]
+    return [e async for e in run(db, provider, sid, uid, question, mode, fault, confirmation=confirmation)]
 
 
 async def evaluate(db):

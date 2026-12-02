@@ -1,12 +1,16 @@
+export type SpeechVoice = { id: string; name: string; accent: string };
 export type Account = {
   scenario: string;
   tier: string;
   contract: string;
+  capabilities?: { renewal_path: "human_review" | "simulated_refund" };
+  refund_policy?: { days: number | null; cap: number | null } | null;
   invoice: string;
   amount: number;
   billed: number;
   engine: "fixture" | "openai";
   voice_micro_usd: number;
+  speech_voices?: SpeechVoice[];
 };
 export type Evidence = { id: string; title: string; text: string };
 export type Event = {
@@ -19,11 +23,16 @@ export type Event = {
   message?: string;
   outcome?: string;
   citation?: Evidence;
+  citations?: Evidence[];
   accepted?: string | null;
   reason?: string;
+  retryable?: boolean;
+  confirmation?: { offer: string; label: string; text: string };
+  confirmation_offer?: string;
   threshold?: number;
   candidates?: { id: string; title: string; score: number }[];
   prompt?: string;
+  prompt_version?: string;
   model?: string;
   micro_usd?: number;
   usage?: {
@@ -41,6 +50,7 @@ export type Turn = {
   events: Event[];
   status: string;
   observations?: Observation[];
+  confirmation_offer?: string;
 };
 export type Workspace = {
   account: Account | null;
@@ -71,6 +81,8 @@ async function errorText(res: Response) {
     : "The service could not finish this request. Please retry.";
 }
 
+export class TurnRateLimit extends Error {}
+
 export async function streamTurn(
   body: object,
   signal: AbortSignal,
@@ -82,6 +94,7 @@ export async function streamTurn(
     body: JSON.stringify(body),
     signal,
   });
+  if (res.status === 429) throw new TurnRateLimit(await errorText(res));
   if (!res.ok || !res.body) throw new Error(await errorText(res));
   const reader = res.body.pipeThrough(new TextDecoderStream()).getReader();
   let buffer = "";

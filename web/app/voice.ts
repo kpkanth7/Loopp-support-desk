@@ -20,26 +20,158 @@ type RecognitionWindow = Window & {
 type Listeners = {
   caption: (text: string) => void;
   final: (text: string) => void;
-  interrupt: () => void;
   level: (value: number) => void;
   ready: () => void;
   error: (message: string) => void;
+  playbackError?: (message: string) => void;
 };
 type Delivery = (
   kind: "speech_started" | "speech_finished" | "speech_interrupted",
 ) => void;
 export type Voice = {
   stop: () => void;
-  speak: (text: string, delivery: Delivery) => void;
+  speak: (text: string, delivery: Delivery, reply?: { id: string; voice: string }) => void;
   silence: () => void;
 };
+
+const playbackTailMs = 400;
+const turnSilenceMs = 950;
+const idleVoiceLevel = 0.019;
+const fillerOnly = /^(?:uh+|um+|hmm+|erm+|ah+)(?: (?:uh+|um+|hmm+|erm+|ah+))*$/;
+
+const voicePreferenceKey = "loopp.playbackVoice";
+const azurePreferenceKey = "loopp.azurePlaybackVoice";
+const playbackLanguage = "en-US";
+const standardAppleVoice = /^(?:Alex|Allison|Ava|Daniel|Fiona|Joelle|Karen|Lee|Moira|Oliver|Rishi|Samantha|Serena|Susan|Tessa|Tom|Veena)(?: \((?:Enhanced|Premium)\))?$/i;
+const standardBrowserVoice = /^(?:Microsoft |(?:Google|Chrome OS)\b.*\bEnglish\b|English(?: \(.*\))?$|en(?:-|$))/i;
+let temporaryVoice: string | undefined;
+let temporaryAzureVoice: string | undefined;
+
+export function getAzureVoicePreference(voices: { id: string }[]) {
+  let saved = temporaryAzureVoice;
+  try { saved ??= window.localStorage.getItem(azurePreferenceKey) ?? undefined; } catch {}
+  return voices.find((voice) => voice.id === saved)?.id ?? voices[0]?.id ?? "";
+}
+
+export function setAzureVoicePreference(id: string) {
+  try {
+    window.localStorage.setItem(azurePreferenceKey, id);
+    temporaryAzureVoice = undefined;
+  } catch {
+    temporaryAzureVoice = id;
+  }
+}
+
+export function getSpeechVoicePreference() {
+  if (temporaryVoice !== undefined) return temporaryVoice;
+  try {
+    return window.localStorage.getItem(voicePreferenceKey) ?? "";
+  } catch {
+    return "";
+  }
+}
+
+export function setSpeechVoicePreference(voiceURI: string) {
+  try {
+    if (voiceURI) window.localStorage.setItem(voicePreferenceKey, voiceURI);
+    else window.localStorage.removeItem(voicePreferenceKey);
+    temporaryVoice = undefined;
+  } catch {
+    temporaryVoice = voiceURI;
+  }
+}
+
+export function professionalPlaybackVoices(synth: SpeechSynthesis) {
+  // Browser voices have no quality or novelty flag. Keep known spoken voice families.
+  const byURI = new Map<string, SpeechSynthesisVoice>();
+  const conflicts = new Set<string>();
+  for (const voice of synth.getVoices()) {
+    if (!voice.voiceURI) continue;
+    const existing = byURI.get(voice.voiceURI);
+    if (!existing) byURI.set(voice.voiceURI, voice);
+    else if (!sameSpeechVoice(existing, voice)) conflicts.add(voice.voiceURI);
+  }
+  return [...byURI.values()].filter((voice) =>
+    !conflicts.has(voice.voiceURI) && /^en(?:-|$)/i.test(voice.lang)
+    && (standardAppleVoice.test(voice.name) || standardBrowserVoice.test(voice.name)),
+  );
+}
+
+function sameSpeechVoice(first: SpeechSynthesisVoice, second: SpeechSynthesisVoice) {
+  return first.voiceURI === second.voiceURI && first.name === second.name
+    && first.lang.toLowerCase() === second.lang.toLowerCase()
+    && first.localService === second.localService;
+}
+
+export function suggestedPlaybackVoices(synth: SpeechSynthesis, preferred: string) {
+  const order = (voice: SpeechSynthesisVoice) => {
+    if (voice.voiceURI === preferred) return 0;
+    return voice.default ? 1 : 2;
+  };
+  const ranked = professionalPlaybackVoices(synth).sort((a, b) => order(a) - order(b));
+  const names = new Set<string>();
+  const accents = new Map<string, SpeechSynthesisVoice>();
+  const distinctVoices: SpeechSynthesisVoice[] = [];
+  for (const voice of ranked) {
+    const accent = voice.lang.toLowerCase();
+    const family = voice.name.toLowerCase().replace(/ \((?:enhanced|premium)\)$/, "");
+    const key = `${family}:${accent}`;
+    if (names.has(key)) continue;
+    names.add(key);
+    distinctVoices.push(voice);
+    if (!accents.has(accent)) accents.set(accent, voice);
+  }
+  return [...new Set([...accents.values(), ...distinctVoices])].slice(0, 4);
+}
+
+function speechUtterance(text: string, voice?: SpeechSynthesisVoice) {
+  const utterance = new SpeechSynthesisUtterance(text);
+  utterance.lang = voice?.lang ?? playbackLanguage;
+  if (voice) utterance.voice = voice;
+  return utterance;
+}
+
+export function previewUtterance(
+  synth: SpeechSynthesis,
+  text: string,
+  choice?: SpeechSynthesisVoice,
+) {
+  if (!choice) return playbackUtterance(synth, text, "");
+  const voice = professionalPlaybackVoices(synth).find((option) => sameSpeechVoice(option, choice));
+  if (!voice) return;
+  const utterance = speechUtterance(text, voice);
+  return utterance.voice && sameSpeechVoice(utterance.voice, voice) ? utterance : undefined;
+}
+
+export function playbackUtterance(
+  synth: SpeechSynthesis,
+  text: string,
+  preferredVoiceURI: string,
+) {
+  const voices = professionalPlaybackVoices(synth);
+  const availableVoice = preferredVoiceURI
+    ? voices.find((voice) => voice.voiceURI === preferredVoiceURI)
+    : undefined;
+  const localEnglish = (voice: SpeechSynthesisVoice) => voice.localService && voice.lang === playbackLanguage;
+  const voice = availableVoice
+    ?? voices.find((option) => option.default && localEnglish(option))
+    ?? voices.find(localEnglish)
+    ?? voices.find((option) => option.default)
+    ?? voices[0];
+  return speechUtterance(text, voice);
+}
+
+function normalizeSpeech(text: string) {
+  return text.normalize("NFKC").toLowerCase().match(/[\p{L}\p{N}]+/gu)?.join(" ") || "";
+}
 
 export async function startVoice(
   live: boolean,
   listeners: Listeners,
+  azure = false,
 ): Promise<Voice> {
   const synth = window.speechSynthesis;
-  if (!synth)
+  if (!azure && !synth)
     throw new Error(
       "Speech playback is unavailable in this browser. You can continue in chat.",
     );
@@ -50,7 +182,7 @@ export async function startVoice(
       "Fixture voice uses browser dictation. Try Chrome or use chat.",
     );
   const stream = await navigator.mediaDevices.getUserMedia({
-    audio: { echoCancellation: true, noiseSuppression: true },
+    audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
   });
   let ctx: AudioContext | undefined,
     socket: WebSocket | undefined,
@@ -61,16 +193,111 @@ export async function startVoice(
     loudFrames = 0,
     active = false,
     ready = false;
+  let quietLevel = 0.006;
   let preRoll: ArrayBuffer[] = [];
+  let playbackText = "",
+    playbackUntil = 0,
+    segmentPlayback = "",
+    recognitionPlayback = "";
+  const pendingCommits: string[] = [];
+  const committedPlayback = new Map<string, string>();
+  const finals = new Map<string, string>();
   const seen = new Set<string>();
   const partial = new Map<string, string>();
   let delivering: Delivery | undefined;
+  let audioRequest: AbortController | undefined;
+  let audioSource: AudioBufferSourceNode | undefined;
+  const recentPlayback = () =>
+    speaking || performance.now() < playbackUntil ? playbackText : "";
+  const publish = (text: string, playback: string) => {
+    const normalized = normalizeSpeech(text);
+    if (normalized && !fillerOnly.test(normalized) && !` ${playback} `.includes(` ${normalized} `))
+      listeners.final(text);
+  };
+  const finishTranscript = (id: string) => {
+    const text = finals.get(id);
+    const playback = committedPlayback.get(id);
+    if (text === undefined || playback === undefined) return;
+    seen.add(id);
+    finals.delete(id);
+    committedPlayback.delete(id);
+    partial.delete(id);
+    listeners.caption("");
+    publish(text, playback);
+  };
   const silence = () => {
+    if (speaking) playbackUntil = performance.now() + playbackTailMs;
     delivering?.("speech_interrupted");
     delivering = undefined;
-    synth.cancel();
+    if (azure) {
+      audioRequest?.abort();
+      audioRequest = undefined;
+      if (audioSource) {
+        audioSource.onended = null;
+        audioSource.stop();
+        audioSource.disconnect();
+        audioSource = undefined;
+      }
+    } else synth.cancel();
     speaking = false;
   };
+  const startDelivery = (text: string, delivery: Delivery) => {
+    speaking = true;
+    playbackText = normalizeSpeech(text);
+    delivering = delivery;
+    delivery("speech_started");
+  };
+  const finishDelivery = (delivery: Delivery) => {
+    if (delivering !== delivery) return;
+    delivering = undefined;
+    speaking = false;
+    playbackUntil = performance.now() + playbackTailMs;
+    delivery("speech_finished");
+  };
+  async function playAzureReply(text: string, delivery: Delivery, reply: { id: string; voice: string }) {
+    if (!ctx) return;
+    const context = ctx;
+    if (audioRequest) silence();
+    const request = new AbortController();
+    audioRequest = request;
+    let failure = "Speech playback is unavailable. Your answer is available in chat.";
+    try {
+      const response = await fetch("/api/turn/" + reply.id + "/speech", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ voice: reply.voice }),
+        signal: request.signal,
+      });
+      if (!response.ok) {
+        const detail = await response.json().catch(() => null);
+        if (typeof detail?.detail === "string") failure = detail.detail;
+        throw new Error(failure);
+      }
+      const bytes = await response.arrayBuffer();
+      if (audioRequest !== request || ended) return;
+      const audio = await context.decodeAudioData(bytes);
+      if (audioRequest !== request || ended) return;
+      const source = context.createBufferSource();
+      audioSource = source;
+      source.buffer = audio;
+      source.connect(context.destination);
+      source.onended = () => {
+        if (audioRequest !== request) return;
+        source.disconnect();
+        audioSource = undefined;
+        audioRequest = undefined;
+        finishDelivery(delivery);
+      };
+      source.start();
+      startDelivery(text, delivery);
+    } catch {
+      if (audioRequest !== request || ended) return;
+      audioSource?.disconnect();
+      audioSource = undefined;
+      audioRequest = undefined;
+      listeners.playbackError?.(failure);
+    }
+  }
   const stop = () => {
     if (ended) return;
     ended = true;
@@ -112,14 +339,20 @@ export async function startVoice(
       socket.onmessage = (e) => {
         const msg = JSON.parse(e.data);
         if (msg.type === "ready") markReady();
-        if (msg.type === "partial") {
+        if (msg.type === "committed") {
+          const playback = pendingCommits.shift();
+          if (playback !== undefined) {
+            committedPlayback.set(msg.id, playback);
+            finishTranscript(msg.id);
+          }
+        }
+        if (msg.type === "partial" && !seen.has(msg.id)) {
           partial.set(msg.id, (partial.get(msg.id) || "") + msg.text);
           listeners.caption(partial.get(msg.id) || "");
         }
         if (msg.type === "final" && !seen.has(msg.id)) {
-          seen.add(msg.id);
-          partial.delete(msg.id);
-          listeners.final(msg.text);
+          finals.set(msg.id, msg.text);
+          finishTranscript(msg.id);
         }
         if (msg.type === "error") fail(msg.text);
       };
@@ -128,11 +361,14 @@ export async function startVoice(
       recognition.continuous = true;
       recognition.interimResults = true;
       recognition.lang = "en-US";
+      recognition.onspeechstart = () => {
+        recognitionPlayback = recentPlayback();
+      };
       recognition.onresult = (e) => {
         const drafts: string[] = [];
         for (let i = e.resultIndex; i < e.results.length; i++) {
           const r = e.results[i];
-          if (r.isFinal) listeners.final(r[0].transcript);
+          if (r.isFinal) publish(r[0].transcript, recognitionPlayback);
           else drafts.push(r[0].transcript);
         }
         listeners.caption(drafts.join(" "));
@@ -163,50 +399,51 @@ export async function startVoice(
       const rms = Math.sqrt(sum / samples.length);
       listeners.level(Math.min(1, rms * 12));
       const now = performance.now();
-      if (rms > (speaking ? 0.038 : 0.019)) {
+      const playback = recentPlayback();
+      if (azure && !active && !playback && rms < idleVoiceLevel)
+        quietLevel += (rms - quietLevel) * 0.05;
+      const bargeIn = azure && Boolean(active ? segmentPlayback : playback);
+      const threshold = bargeIn
+        ? Math.max(0.018, quietLevel * 3)
+        : !active && playback ? 0.045 : idleVoiceLevel;
+      if (rms > threshold) {
         loudFrames++;
         lastVoice = now;
-      } else loudFrames = 0;
+      } else loudFrames = bargeIn ? Math.max(0, loudFrames - 1) : 0;
       if (!active) {
+        // Keep the first syllable and tolerate a short dip during Azure playback.
         preRoll.push(buf);
-        if (preRoll.length > 6) preRoll.shift();
-        if (loudFrames < 2) return;
+        if (preRoll.length > 10) preRoll.shift();
+        if (loudFrames < (bargeIn ? 4 : playback ? 7 : 5)) return;
         active = true;
+        segmentPlayback = playback;
         silence();
-        listeners.interrupt();
         if (socket?.readyState === WebSocket.OPEN)
           for (const piece of preRoll) socket.send(piece);
         preRoll = [];
       } else if (socket?.readyState === WebSocket.OPEN) socket.send(buf);
-      if (active && now - lastVoice > 500) {
+      if (active && now - lastVoice > turnSilenceMs) {
         active = false;
-        if (socket?.readyState === WebSocket.OPEN) socket.send("commit");
+        if (socket?.readyState === WebSocket.OPEN) {
+          pendingCommits.push(segmentPlayback);
+          socket.send("commit");
+        }
       }
     };
     return {
       stop,
       silence,
-      speak(text, delivery) {
-        if (ended) return;
-        const utterance = new SpeechSynthesisUtterance(text);
-        utterance.lang = "en-US";
-        utterance.rate = 1;
-        const voice = synth
-          .getVoices()
-          .find((v) => v.localService && v.lang === "en-US");
-        if (voice) utterance.voice = voice;
+      speak(text, delivery, reply) {
+        if (ended || (live && (active || pendingCommits.length || committedPlayback.size))) return;
+        if (azure) {
+          if (reply) void playAzureReply(text, delivery, reply);
+          return;
+        }
+        const utterance = playbackUtterance(synth, text, getSpeechVoicePreference());
         utterance.onstart = () => {
-          speaking = true;
-          delivering = delivery;
-          delivery("speech_started");
+          if (!ended) startDelivery(text, delivery);
         };
-        utterance.onend = () => {
-          if (delivering === delivery) {
-            delivery("speech_finished");
-            delivering = undefined;
-          }
-          speaking = synth.speaking;
-        };
+        utterance.onend = () => finishDelivery(delivery);
         utterance.onerror = (e) => {
           if (e.error !== "canceled" && e.error !== "interrupted")
             fail(

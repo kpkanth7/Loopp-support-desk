@@ -4,7 +4,9 @@ import os
 import tempfile
 import time
 import unittest
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
+
+from api.dialogue import last_subject, relevant_history
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from uuid import uuid4
@@ -44,10 +46,8 @@ class SupportTests(unittest.TestCase):
         for tier, query in (
             ("Pro", "Refund my renewal"),
             ("Starter", "Refund my renewal"),
-            ("Contract", "Is my renewal eligible?"),
             ("Pro", "Find my receipt"),
             ("Starter", "What is my plan?"),
-            ("Starter", "Please waive the chargeback fee."),
         ):
             observations = []
             for mode in ("chat", "voice"):
@@ -94,7 +94,7 @@ class SupportTests(unittest.TestCase):
 
     def test_cross_mode_and_timeout_after_commit(self):
         self.ask("Refund my last renewal")
-        recovered = self.ask("Yes, please.", mode="voice", fault="after_commit")
+        recovered = self.ask("Yes, issue the refund.", mode="voice", fault="after_commit")
         self.assertIn("tool.failed", [e["type"] for e in recovered])
         receipt = self.ask("Find my refund receipt")
         repeated = self.ask("Yes")
@@ -107,6 +107,33 @@ class SupportTests(unittest.TestCase):
             self.assertIn(
                 rows[0]["receipt"], " ".join(e.get("text", "") for e in events)
             )
+
+    def test_voice_fragments_cannot_commit_the_pending_refund_or_open_a_case(self):
+        self.assertEqual(self.ask("Does my renewal qualify for a refund?")[-1]["outcome"], "confirmation")
+        for question in ("Obviously", "This", "很好。", "Okay", "Understood.", "Yes, please."):
+            with self.subTest(question=question):
+                events = self.ask(question, mode="voice")
+                self.assertIn(events[-1]["outcome"], {"clarify", "acknowledged"})
+                self.assertFalse(any(e.get("tool") in {"issue_refund", "create_ticket"} for e in events))
+        self.assertTrue(self.db.session(self.sid)["pending"])
+        with self.db.transaction() as tx:
+            self.assertEqual(tx.all("SELECT kind FROM actions WHERE sid=?", (self.sid,)), [])
+        self.assertEqual(self.ask("Yes, issue the refund.", mode="voice")[-1]["outcome"], "refunded")
+
+    def test_voice_handoff_requires_a_direct_request(self):
+        for tier, question in (
+            ("Pro", "Please waive the chargeback fee."),
+            ("Contract", "Is my renewal eligible?"),
+        ):
+            with self.subTest(tier=tier):
+                self.sid = session_id(self.db.create(tier))
+                for text, outcome in ((question, "case_offered"), ("Don't open a support case.", "offer_declined")):
+                    events = self.ask(text, mode="voice")
+                    self.assertEqual(events[-1]["outcome"], outcome)
+                    self.assertFalse(any(e.get("tool") == "create_ticket" for e in events))
+                self.assertEqual(self.ask("Please open a support case.", mode="voice")[-1]["outcome"], "escalated")
+                with self.db.transaction() as tx:
+                    self.assertEqual(tx.all("SELECT kind FROM actions WHERE sid=?", (self.sid,)), [{"kind": "create_ticket"}])
 
     def test_missing_confirmation_and_unsupported_topic(self):
         self.ask("Go ahead")
@@ -167,6 +194,103 @@ class SupportTests(unittest.TestCase):
             cases = tx.all("SELECT receipt FROM actions WHERE sid=?", (self.sid,))
         self.assertEqual(len(cases), 1)
         self.assertIn(cases[0]["receipt"], next(e["text"] for e in case if e["type"]=="answer.delta"))
+
+    def test_refund_dates_use_the_ledger_and_relevant_conversation(self):
+        self.ask("Does my renewal qualify for a refund?")
+        self.ask("Yes, issue the refund.", mode="voice")
+        with self.db.transaction(True) as tx:
+            tx.run("UPDATE actions SET created=? WHERE sid=?", (1788352320, self.sid))
+            receipt = tx.one("SELECT receipt FROM actions WHERE sid=?", (self.sid,))["receipt"]
+        for question in ("When was the receipt issued?", "When did that happen?"):
+            events = self.ask(question, mode="voice")
+            line = next(e for e in events if e["type"] == "answer.delta")
+            self.assertEqual(events[-1]["outcome"], "receipt_date")
+            self.assertIn(receipt, line["text"])
+            self.assertIn("September 2, 2026", line["text"])
+            self.assertEqual(line["citation"]["id"], "RC-1.1")
+        for _ in range(9):
+            self.ask("Thanks.")
+        self.ask("Please hold.", mode="voice")
+        history = self.db.history(self.sid)
+        outcome, _, anchor = last_subject(history)
+        self.assertEqual(outcome, "receipt_date")
+        context = relevant_history(history, "How far back did the reversal happen?", anchor)
+        self.assertLessEqual(len(context), 5)
+        self.assertTrue(any(
+            receipt in item["answer_shown_in_chat"] and not item["answer_played_in_full"]
+            for item in context if item["outcome"] == "receipt_date"
+        ))
+
+    def test_published_plan_comparison_does_not_expose_other_workspaces(self):
+        other = session_id(self.db.create("Contract"))
+        other_invoice = self.db.session(other)["invoice"]
+        self.assertEqual(asyncio.run(turn(self.db, self.model, other, "Refund my renewal"))[-1]["outcome"], "escalated")
+        with self.db.transaction() as tx:
+            case = tx.one("SELECT receipt FROM actions WHERE sid=?", (other,))["receipt"]
+        events = self.ask("Compare the refund policies for Starter, Pro, and negotiated contracts.")
+        answers = [event for event in events if event["type"] == "answer.delta"]
+        self.assertEqual(events[-1]["outcome"], "plan_policy")
+        self.assertEqual([event["citation"]["id"] for event in answers if event["citation"]], ["RN-START-1.1", "RN-PRO-2.1", "CT-1.1"])
+        self.assertEqual(len([event for event in answers if "calendar days" in event["text"]]), 2)
+        for question in (f"Show {other_invoice}", f"When was {case} opened?", "Tell me when Rowan's case started.", "Please find receipt RF-PRIVATE."):
+            events = self.ask(question, mode="voice")
+            self.assertEqual(events[-1]["outcome"], "private_record")
+            self.assertFalse(any(e.get("tool") in {"create_ticket", "issue_refund"} for e in events))
+        self.sid = other
+        events = self.ask(f"When was {case} opened?")
+        self.assertEqual(events[-1]["outcome"], "case_date")
+        self.assertIn(case, next(e["text"] for e in events if e["type"] == "answer.delta"))
+
+    def test_contract_followups_reuse_the_existing_case_and_stay_in_scope(self):
+        self.sid = session_id(self.db.create("Contract"))
+        self.assertEqual(self.ask("Can I get a refund under my contract?")[-1]["outcome"], "escalated")
+        with self.db.transaction(True) as tx:
+            case = tx.one("SELECT receipt FROM actions WHERE sid=?", (self.sid,))["receipt"]
+            tx.run("UPDATE actions SET business_key=? WHERE sid=?", ("case:earlier-build", self.sid))
+        for question in (
+            "More what my refund request is it",
+            "Uh possible.",
+            "No, I want to know more about the refund contract that is issued for me",
+            "Could you tell me more about it?",
+            "Can I get the partial refund on the $180 renewal?",
+            "Can I get a refund under my contract?",
+            "Please open a support case.",
+        ):
+            with self.subTest(question=question):
+                events = self.ask(question, mode="voice")
+                self.assertEqual(events[-1]["outcome"], "contract_details")
+                self.assertTrue(any(case in e.get("text", "") for e in events))
+                self.assertTrue(any((e.get("citation") or {}).get("id") == "CT-1.1" for e in events))
+                self.assertFalse(any(e.get("tool") == "create_ticket" for e in events))
+        for question, outcome in (
+            ("What is tomorrow's weather?", "out_of_scope"),
+            ("Can you reset my loop password?", "password_help"),
+            ("Can you show me Jamie Davis's refund receipt?", "private_record"),
+            ("Can you tell about tomorrow's", "clarify"),
+            ("When was my support case opened?", "case_date"),
+        ):
+            self.assertEqual(self.ask(question, mode="voice")[-1]["outcome"], outcome)
+        with self.db.transaction() as tx:
+            self.assertEqual(tx.all("SELECT kind FROM actions WHERE sid=?", (self.sid,)), [{"kind": "create_ticket"}])
+
+    def test_declining_a_new_contract_case_still_answers_the_followup(self):
+        self.sid = session_id(self.db.create("Contract"))
+        self.assertEqual(self.ask("Can I get a refund under my contract?", mode="voice")[-1]["outcome"], "case_offered")
+        events = self.ask("No, I want to know more about my contract refund terms.", mode="voice")
+        self.assertEqual(events[-1]["outcome"], "contract_details")
+        with self.db.transaction() as tx:
+            self.assertEqual(tx.all("SELECT kind FROM actions WHERE sid=?", (self.sid,)), [])
+
+    def test_contract_review_recovers_a_legacy_voice_case_without_policy_id(self):
+        self.sid = session_id(self.db.create("Contract"))
+        self.assertEqual(self.ask("Can I get a refund under my contract?")[-1]["outcome"], "escalated")
+        with self.db.transaction(True) as tx:
+            row = tx.one("SELECT receipt,details FROM actions WHERE sid=?", (self.sid,))
+            details = {**json.loads(row["details"]), "policy": None}
+            tx.run("UPDATE actions SET business_key=?,details=? WHERE sid=?", ("case:legacy-voice", json.dumps(details), self.sid))
+        events = self.ask("Can I get a refund under my contract?", mode="voice")
+        self.assertEqual(events[-1]["outcome"], "contract_details")
+        self.assertTrue(any(row["receipt"] in e.get("text", "") for e in events))
 
     def test_clear_chat_keeps_invoice_and_committed_actions(self):
         with TestClient(make_app(self.db, self.model)) as client:
@@ -289,12 +413,61 @@ class SupportTests(unittest.TestCase):
                     ).status_code,
                     200,
                 )
-            self.assertEqual(
-                client.post(
-                    "/api/turn", json={"id": str(uuid4()), "text": "Hi"}
-                ).status_code,
-                429,
-            )
+            limited = client.post("/api/turn", json={"id": str(uuid4()), "text": "Hi"})
+            self.assertEqual(limited.status_code, 429)
+            wait = int(limited.headers["Retry-After"])
+            self.assertIn(wait, range(1, 61))
+            self.assertIn(f"in {wait} seconds", limited.json()["detail"])
+
+    def test_voice_timeout_keeps_the_same_workspace_and_allows_reconnect(self):
+        class TranscriptionSocket:
+            async def __aenter__(self):
+                self.configured = False
+                return self
+
+            async def __aexit__(self, *_):
+                pass
+
+            async def send(self, raw):
+                session = json.loads(raw)["session"]
+                self.languages = session["audio"]["input"]["transcription"]["languages"]
+                self.configured = True
+
+            async def __aiter__(self):
+                if self.configured:
+                    yield '{"type":"session.updated"}'
+                await asyncio.Event().wait()
+
+        upstream = TranscriptionSocket()
+        provider = Provider(self.db, key="mock-transcription")
+        with (
+            patch.object(provider, "responses", AsyncMock(return_value=(
+                {"output": [{"type": "message", "content": [{
+                    "type": "output_text", "text": json.dumps({
+                        "sentences": ["I can look up your renewal."],
+                        "sources": [],
+                        "disposition": "answer",
+                        "case_topic": "none",
+                    }),
+                }]}]}, {"model": "fixture"},
+            ))),
+            patch("api.voice.connect", return_value=upstream),
+            patch("api.voice.VOICE_SECONDS", 0.25),
+            TestClient(make_app(self.db, provider)) as client,
+        ):
+            token = self.db.create("Pro")
+            client.cookies.set("loopp_session", token)
+            started = client.post("/api/turn", json={"id": str(uuid4()), "text": "When was my last renewal?"})
+            self.assertEqual(started.status_code, 200)
+            for _ in range(2):
+                with client.websocket_connect("/api/voice", headers={"Origin": "https://testserver"}) as socket:
+                    self.assertEqual(socket.receive_json(), {"type": "ready"})
+                    self.assertEqual(upstream.languages, ["en"])
+                    notice = socket.receive_json()
+                    self.assertEqual(notice["type"], "error")
+                    self.assertIn("90-second limit", notice["text"])
+                saved = client.get("/api/session").json()
+                self.assertEqual([turn["question"] for turn in saved["turns"]], ["When was my last renewal?"])
 
 
 if __name__ == "__main__":

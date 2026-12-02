@@ -2,8 +2,9 @@
 
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { Account, Event, Turn, Workspace, Observation } from "./lib";
-import { request, streamTurn, usd } from "./lib";
-import { startVoice, type Voice } from "./voice";
+import { request, streamTurn, TurnRateLimit, usd } from "./lib";
+import { getAzureVoicePreference, startVoice, type Voice } from "./voice";
+import { VoiceSettings } from "./voice-settings";
 import { Trace } from "./trace";
 
 const prompts = [
@@ -24,6 +25,7 @@ const prompts = [
   },
 ];
 const invoicePrompt = { icon: "▤", title: "Look up charge", text: "When was my last renewal?" };
+const casesPrompt = { icon: "◎", title: "List my active cases", text: "Which of my support cases are active?" };
 const contractPrompts = [
   { icon: "↶", title: "Review contract refund", text: "Can I get a refund under my contract?" },
   invoicePrompt,
@@ -85,7 +87,11 @@ export default function Desk() {
     [turns, setTurns] = useState<Turn[]>([]);
   const [scenarios, setScenarios] = useState<Workspace["scenarios"]>([]);
   const scenario = scenarios.find(s => s.id === account?.scenario);
-  const suggestions = scenario?.id === "Contract" ? contractPrompts
+  const refundPolicy = account?.refund_policy;
+  const reviewRequired = account?.capabilities
+    ? account.capabilities.renewal_path === "human_review" : account?.contract === "negotiated";
+  const suggestions = reviewRequired
+    ? account?.engine === "openai" ? [contractPrompts[0], invoicePrompt, casesPrompt] : contractPrompts
     : scenario?.id === "Starter" ? [invoicePrompt, prompts[0], prompts[2]] : [prompts[0], invoicePrompt, prompts[1]];
   const clearDialog = useRef<HTMLDialogElement>(null);
   const [clearing, setClearing] = useState(false);
@@ -170,7 +176,7 @@ export default function Desk() {
     ).catch(() => {});
     return cancelPending.current;
   }
-  async function submit(value: string, mode: "chat" | "voice" = "chat") {
+  async function submit(value: string, mode: "chat" | "voice" = "chat", confirmation?: string) {
     const text = value.trim();
     if (!text || !account || (mode === "chat" && active.current)) return;
     if (mode === "voice") await interrupt();
@@ -187,9 +193,11 @@ export default function Desk() {
     setFresh((prev) => new Set(prev).add(id));
     setTurns((prev) => [
       ...prev,
-      { id, question: text, mode, status: "running", events: [] },
+      { id, question: text, mode, status: "running", events: [], confirmation_offer: confirmation },
     ]);
     const started = performance.now();
+    const azureVoices = account.speech_voices;
+    const speechSegments: { text: string; seq: number }[] = [];
     let firstSeq = 0,
       lastSeq = 0,
       firstPaint = false,
@@ -238,7 +246,9 @@ export default function Desk() {
       if (event.type === "answer.delta" && event.text && event.seq) {
         lastSeq = event.seq;
         if (!firstSeq) firstSeq = event.seq;
-        if (voice.current) {
+        if (azureVoices?.length) {
+          speechSegments.push({ text: event.text, seq: event.seq });
+        } else if (voice.current) {
           const seq = event.seq;
           const generation = voiceGeneration.current;
           voice.current.speak(event.text, (kind) => {
@@ -248,22 +258,41 @@ export default function Desk() {
           });
         }
       }
-      if (event.type === "turn.done") finished = true;
+      if (event.type === "turn.done") {
+        finished = true;
+        if (azureVoices?.length && speechSegments.length && voice.current) {
+          const generation = voiceGeneration.current;
+          voice.current.speak(speechSegments.map((part) => part.text).join(" "), (kind) => {
+            if (kind === "speech_finished") {
+              for (const part of speechSegments) observe(kind, part.seq);
+            } else observe(kind, speechSegments[0].seq);
+            if (generation === voiceGeneration.current)
+              setVoiceState(kind === "speech_started" ? "speaking" : "listening");
+          }, { id, voice: getAzureVoicePreference(azureVoices) });
+        }
+      }
     };
     const selectedFault = fault;
     setFault("");
     try {
       await streamTurn(
-        { id, text, mode, fault: selectedFault || null },
+        { id, text, mode, fault: selectedFault || null, confirmation },
         controller.signal,
         add,
       );
     } catch (e) {
-      if (!controller.signal.aborted)
+      if (!controller.signal.aborted) {
+        const endedVoice =
+          e instanceof TurnRateLimit && mode === "voice" && voice.current !== null;
+        if (endedVoice) stopVoice();
+        const notice = e instanceof Error ? e.message : "Connection interrupted.";
         add({
           type: "turn.failed",
-          message: e instanceof Error ? e.message : "Connection interrupted.",
+          message: endedVoice
+            ? notice + " Select Voice mode to reconnect after the wait."
+            : notice,
         });
+      }
     } finally {
       if (active.current?.id === id) {
         active.current = null;
@@ -290,9 +319,6 @@ export default function Desk() {
         level: (value) => {
           if (generation === voiceGeneration.current) setLevel(value);
         },
-        interrupt: () => {
-          if (generation === voiceGeneration.current) void interrupt();
-        },
         final: (text) => {
           if (generation === voiceGeneration.current)
             void submitRef.current(text, "voice");
@@ -306,7 +332,10 @@ export default function Desk() {
             setError(msg);
           }
         },
-      });
+        playbackError: (msg) => {
+          if (generation === voiceGeneration.current) setError(msg);
+        },
+      }, Boolean(account?.speech_voices?.length));
       if (generation !== voiceGeneration.current) device.stop();
       else voice.current = device;
     } catch (e) {
@@ -390,22 +419,35 @@ export default function Desk() {
       <main className="main">
         <div className="pageHeading">
           <div>
-            <p className="breadcrumb">
-              Workspace <span>/</span> Support desk
-            </p>
+            <button
+              type="button"
+              className="workspaceSwitch"
+              disabled={busy || clearing}
+              onClick={() => { setPicker(true); setError(""); }}
+            >
+              <strong>{scenario ? `${scenario.id} workspace` : "Demo workspace"}</strong>
+              <span>Switch</span>
+            </button>
             <h1>
               Support desk<span>.</span>
             </h1>
           </div>
           <div className="deskActions">
-          <button type="button" className="voiceLaunch" aria-pressed={voiceState !== "off"}
-            disabled={!account || clearing} onClick={() => void toggleVoice()}>
-            <span className="micGlyph" aria-hidden="true"><i /></span>
-            {voiceState === "off" ? "Voice mode" : "End voice"}
-          </button>
-          <button className="traceButton" onClick={() => showTrace()}>
-            <span>≋</span> Turn trace
-          </button>
+            <div className="voiceControls">
+              <button type="button" className="voiceLaunch" aria-pressed={voiceState !== "off"}
+                disabled={!account || clearing} onClick={() => void toggleVoice()}>
+                <span className="micGlyph" aria-hidden="true"><i /></span>
+                {voiceState === "off" ? "Voice mode" : "End voice"}
+              </button>
+              <VoiceSettings
+                voiceActive={voiceState !== "off"}
+                disabled={!account || clearing}
+                azureVoices={account?.speech_voices}
+              />
+            </div>
+            <button className="traceButton" onClick={() => showTrace()}>
+              <span>≋</span> Turn trace
+            </button>
           </div>
         </div>
         <div className="grid">
@@ -477,9 +519,12 @@ export default function Desk() {
                 const answer = t.events
                   .filter((e) => e.type === "answer.delta")
                   .map((e) => e.text)
-                  .join(" ");
-                const source = t.events.find((e) => e.citation)?.citation;
+                  .join(t.events.some((event) => event.tool === "compare_plans") ? "\n" : " ");
+                const sources = new Map(t.events.flatMap((event) =>
+                  (event.citations ?? (event.citation ? [event.citation] : [])).map((source) => [source.id, source] as const),
+                ));
                 const failure = t.events.find((e) => e.type === "turn.failed");
+                const confirmation = t.events.at(-1)?.confirmation;
                 return (
                   <article key={t.id}>
                     <div className="question">{t.question}</div>
@@ -510,27 +555,42 @@ export default function Desk() {
                         {failure && (
                           <p className="failure">
                             {failure.message}{" "}
-                            <button
-                              disabled={busy}
-                              onClick={() => void submit(t.question)}
-                            >
-                              Retry
-                            </button>
+                            {failure.retryable !== false && (
+                              <button
+                                disabled={busy}
+                                onClick={() => void submit(
+                                  t.question,
+                                  t.mode === "voice" ? "voice" : "chat",
+                                  t.confirmation_offer ?? t.events[0]?.confirmation_offer,
+                                )}
+                              >
+                                Retry
+                              </button>
+                            )}
                           </p>
                         )}
-                        {source && (
-                          <details className="source">
+                        {[...sources.values()].map((source) => (
+                          <details className="source" key={source.id}>
                             <summary>▤ &nbsp;{source.title}</summary>
                             <p>{source.text}</p>
                             <code>{source.id}</code>
                           </details>
-                        )}
+                        ))}
                         {t.status !== "running" && (
                           <button
                             className="textButton"
                             onClick={() => showTrace(t.id)}
                           >
                             View trace ↗
+                          </button>
+                        )}
+                        {confirmation && t.id === turns.at(-1)?.id && (
+                          <button
+                            className="confirmationButton"
+                            disabled={busy}
+                            onClick={() => void submit(confirmation.text, "chat", confirmation.offer)}
+                          >
+                            {confirmation.label}
                           </button>
                         )}
                       </div>
@@ -597,15 +657,6 @@ export default function Desk() {
                 <strong>{scenario?.name || "Select an account"}</strong>
                 <small>{scenario?.workspace || "Demo workspace"}</small>
               </div>
-              <button
-                onClick={() => {
-                  setPicker(true);
-                  setError("");
-                }}
-                disabled={busy}
-              >
-                Switch
-              </button>
             </div>
             <dl className="facts">
               <div>
@@ -623,6 +674,32 @@ export default function Desk() {
                 </dd>
               </div>
             </dl>
+            {account && (
+              <section className="planPolicy" aria-label="Renewal refund policy">
+                <h3>Renewal refunds</h3>
+                {reviewRequired ? (
+                  <p>Human review required</p>
+                ) : refundPolicy?.days != null && refundPolicy.cap != null ? (
+                  <p>Within {refundPolicy.days} calendar days <span>Up to {usd(refundPolicy.cap)} per renewal</span></p>
+                ) : (
+                  <p>Ask about the terms for this invoice.</p>
+                )}
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={() => void submit("Compare the refund policies for Starter, Pro, and negotiated contracts.")}
+                >
+                  Compare refund policies
+                </button>
+                {account.engine === "openai" && (!reviewRequired || turns.length > 0) && (
+                  <div>
+                    <button type="button" disabled={busy} onClick={() => void submit(casesPrompt.text)}>
+                      View active cases
+                    </button>
+                  </div>
+                )}
+              </section>
+            )}
             <div className="invoice">
               <div className="invoiceTop">
                 <span>Latest renewal</span>
@@ -717,6 +794,7 @@ export default function Desk() {
               </select>
             </label>
             <p className="scenarioPreview">{scenarios.find(s => s.id === tier)?.intro}</p>
+            <p>Each demo account opens a separate invoice and conversation.</p>
             {needsCode && !account && (
               <label>
                 Development access code

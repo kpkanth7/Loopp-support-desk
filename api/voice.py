@@ -13,6 +13,10 @@ from .provider import TRANSCRIBE
 from .store import Limit, session_id
 
 
+VOICE_SECONDS = 90
+VOICE_TIMEOUT = "Voice reached its 90-second limit. Select Voice mode to reconnect to this conversation."
+
+
 def same_origin(ws):
     origin = urlsplit(ws.headers.get("origin", ""))
     if not origin.hostname:
@@ -33,15 +37,19 @@ async def voice_session(ws: WebSocket, store, provider):
     try:
         store.rate("voice:" + sid, 3)
         with store.transaction(True) as tx:
+            now = time.time()
+            voice_lease = now + VOICE_SECONDS + 5
             if (
                 tx.run(
                     "UPDATE sessions SET voice_until=? WHERE id=? AND voice_until<?",
-                    (time.time() + 95, sid, time.time()),
+                    (voice_lease, sid, now),
                 ).rowcount
                 != 1
             ):
                 raise Limit("A microphone session is already open.")
-    except Limit:
+    except Limit as exc:
+        await ws.accept()
+        await ws.send_json({"type": "error", "text": str(exc)})
         await ws.close(code=1008)
         return
     await ws.accept()
@@ -49,11 +57,12 @@ async def voice_session(ws: WebSocket, store, provider):
     audio_bytes = 0
     reservation = None
     upstream_open = False
+    deadline = asyncio.timeout(VOICE_SECONDS)
     try:
         # At most 90 seconds of audio; reserve two full minutes before opening the socket.
         reservation = store.reserve(provider.pool, 34_000, "transcription", sid[:12])
         async with (
-            asyncio.timeout(90),
+            deadline,
             connect(
                 "wss://api.openai.com/v1/realtime?intent=transcription",
                 additional_headers={"Authorization": "Bearer " + provider.key},
@@ -71,7 +80,10 @@ async def voice_session(ws: WebSocket, store, provider):
                             "audio": {
                                 "input": {
                                     "format": {"type": "audio/pcm", "rate": 24000},
-                                    "transcription": {"model": TRANSCRIBE},
+                                    "transcription": {
+                                        "model": TRANSCRIBE,
+                                        "languages": ["en"],
+                                    },
                                     "turn_detection": None,
                                 }
                             },
@@ -91,8 +103,8 @@ async def voice_session(ws: WebSocket, store, provider):
                         if len(chunk) > 16384 or len(chunk) % 2:
                             raise ValueError("Invalid audio frame.")
                         audio_bytes += len(chunk)
-                        if audio_bytes > 90 * 48000:
-                            raise ValueError("Voice time limit reached.")
+                        if audio_bytes > VOICE_SECONDS * 48000:
+                            raise ValueError(VOICE_TIMEOUT)
                         await upstream.send(
                             json.dumps(
                                 {
@@ -112,6 +124,8 @@ async def voice_session(ws: WebSocket, store, provider):
                     kind = item.get("type")
                     if kind == "session.updated":
                         await ws.send_json({"type": "ready"})
+                    elif kind == "input_audio_buffer.committed":
+                        await ws.send_json({"type": "committed", "id": item["item_id"]})
                     elif kind in (
                         "conversation.item.input_audio_transcription.delta",
                         "conversation.item.input_audio_transcription.completed",
@@ -143,11 +157,12 @@ async def voice_session(ws: WebSocket, store, provider):
                     task.cancel()
                 await asyncio.gather(*tasks, return_exceptions=True)
     except (Exception, WebSocketDisconnect) as exc:
-        message = (
-            str(exc)
-            if isinstance(exc, (Limit, ValueError))
-            else "Voice session ended. Continue in chat or reconnect."
-        )
+        if deadline.expired():
+            message = VOICE_TIMEOUT
+        elif isinstance(exc, (Limit, ValueError)):
+            message = str(exc)
+        else:
+            message = "Voice disconnected. Select Voice mode to reconnect to this conversation."
         try:
             await ws.send_json({"type": "error", "text": message})
         except (RuntimeError, WebSocketDisconnect, OSError):
@@ -158,7 +173,10 @@ async def voice_session(ws: WebSocket, store, provider):
             seconds = max(time.monotonic() - started, audio_bytes / 48000)
             store.settle(reservation, math.ceil(min(120, seconds + 1) * 17000 / 60))
         with store.transaction(True) as tx:
-            tx.run("UPDATE sessions SET voice_until=0 WHERE id=?", (sid,))
+            tx.run(
+                "UPDATE sessions SET voice_until=0 WHERE id=? AND voice_until=?",
+                (sid, voice_lease),
+            )
         try:
             await ws.close()
         except (RuntimeError, WebSocketDisconnect, OSError):

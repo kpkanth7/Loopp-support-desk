@@ -3,11 +3,13 @@
 import hashlib
 import hmac
 import json
+import math
 import os
 import secrets
 import sqlite3
 import time
 from contextlib import contextmanager
+from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -15,6 +17,7 @@ from .scenarios import SCENARIOS
 
 ROOT = Path(__file__).resolve().parent
 LOCAL = ROOT.parent / ".local" / "loopp-support-desk.sqlite3"
+SPEECH_CAPS = {"development": (5_000, 15_000, 25_000), "reviewers": (20_000, 70_000, 100_000)}
 
 
 class Conflict(Exception):
@@ -23,6 +26,12 @@ class Conflict(Exception):
 
 class Limit(Exception):
     pass
+
+
+class RateLimit(Limit):
+    def __init__(self, retry_after):
+        self.retry_after = retry_after
+        super().__init__(f"Too many requests. Try again in {retry_after} seconds.")
 
 
 class Tx:
@@ -142,17 +151,68 @@ class Store:
                 )
                 tx.run("UPDATE usage SET amount=?, settled=1 WHERE id=?", (actual, key))
 
-    def rate(self, key, limit, window=60):
-        bucket = int(time.time()) // window
+    def speech_windows(self, tx, pool, enabled, now):
+        month = datetime.fromtimestamp(now, timezone.utc).replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+        windows = (
+            ("day", now - 86_400),
+            ("week", now - 604_800),
+            ("month", month.timestamp()),
+        )
+        results = []
+        for (window, since), cap in zip(windows, SPEECH_CAPS[pool], strict=True):
+            boundary = ">=" if window == "month" else ">"
+            counts = tx.one(
+                f"""SELECT COALESCE(SUM(CASE WHEN settled=1 THEN characters ELSE 0 END),0) AS used,
+                COALESCE(SUM(CASE WHEN settled=0 THEN characters ELSE 0 END),0) AS reserved
+                FROM speech_usage WHERE pool=? AND created{boundary}?""",
+                (pool, since),
+            )
+            limit = cap if enabled else 0
+            results.append({"pool": pool, "window": window, "cap": limit, **counts,
+                            "remaining": max(0, limit - counts["used"] - counts["reserved"])})
+        return results
+
+    def reserve_speech(self, pool, characters, trace):
+        if characters <= 0:
+            raise ValueError("A speech reservation must be positive.")
+        key = secrets.token_hex(12)
         with self.transaction(True) as tx:
-            tx.run("DELETE FROM rates WHERE expires<?", (time.time(),))
+            # Serialize the check and reservation across Vercel instances in this pool.
+            budget = tx.lock("SELECT cap FROM budgets WHERE pool=?", (pool,))
+            now = time.time()
+            windows = self.speech_windows(tx, pool, budget["cap"] > 0, now)
+            if any(characters > window["remaining"] for window in windows):
+                raise Limit("The speech allowance is exhausted. Your answer is available in chat.")
+            row = tx.one(
+                """INSERT INTO speech_usage (id,pool,trace,created,characters) VALUES(?,?,?,?,?)
+                ON CONFLICT (pool,trace) DO NOTHING RETURNING id""",
+                (key, pool, trace, now, characters),
+            )
+            if not row:
+                raise Conflict("Audio was already requested for this reply.")
+        return key
+
+    def settle_speech(self, key, charged):
+        with self.transaction(True) as tx:
+            tx.run(
+                """UPDATE speech_usage SET settled=1,
+                characters=CASE WHEN ? THEN characters ELSE 0 END WHERE id=? AND settled=0""",
+                (charged, key),
+            )
+
+    def rate(self, key, limit, window=60):
+        now = time.time()
+        bucket = int(now) // window
+        reset = (bucket + 1) * window
+        with self.transaction(True) as tx:
+            tx.run("DELETE FROM rates WHERE expires<?", (now,))
             row = tx.one(
                 """INSERT INTO rates VALUES(?,?,1,?) ON CONFLICT(k,bucket)
                 DO UPDATE SET n=rates.n+1 RETURNING n""",
-                (key, bucket, (bucket + 1) * window),
+                (key, bucket, reset),
             )
             if row["n"] > limit:
-                raise Limit("Too many requests. Try again in a minute.")
+                raise RateLimit(math.ceil(reset - now))
 
     def create(self, tier):
         scenario = SCENARIOS[tier]
@@ -253,18 +313,38 @@ class Store:
                 WHERE t.sid=? AND t.created>s.chat_cleared_at ORDER BY t.created DESC LIMIT ?""",
                 (sid, limit),
             )
-            if not rows:
-                return []
-            signals = tx.all(
-                """SELECT turn,kind,seq,ms FROM observations WHERE sid=? AND turn IN
-                (SELECT id FROM turns WHERE sid=? ORDER BY created DESC LIMIT ?) ORDER BY ms""",
-                (sid, sid, limit),
+            return self._history_turns(tx, sid, rows)
+
+    def search_history(self, sid, terms, limit=4):
+        if not terms:
+            return []
+        rank = " + ".join("CASE WHEN LOWER(t.question) LIKE ? THEN 1 ELSE 0 END" for _ in terms)
+        with self.transaction() as tx:
+            rows = tx.all(
+                f"""SELECT * FROM (
+                  SELECT t.*, ({rank}) AS matches
+                  FROM turns t JOIN sessions s ON s.id=t.sid
+                  WHERE t.sid=? AND t.created>s.chat_cleared_at AND t.status='done'
+                ) AS matched WHERE matches>0 ORDER BY matches DESC, created DESC LIMIT ?""",
+                (*[f"%{term}%" for term in terms], sid, limit),
             )
+            return self._history_turns(tx, sid, rows)
+
+    @staticmethod
+    def _history_turns(tx, sid, rows):
+        if not rows:
+            return []
+        placeholders = ",".join("?" for _ in rows)
+        signals = tx.all(
+            f"""SELECT turn,kind,seq,ms FROM observations
+            WHERE sid=? AND turn IN ({placeholders}) ORDER BY ms""",
+            (sid, *[row["id"] for row in rows]),
+        )
         for row in rows:
             row.pop("sid")
             row["events"] = json.loads(row["events"])
             row["observations"] = [s for s in signals if s["turn"] == row["id"]]
-        return list(reversed(rows))
+        return sorted(rows, key=lambda row: row["created"])
 
 
 def digest(text):

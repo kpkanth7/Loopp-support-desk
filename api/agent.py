@@ -4,37 +4,40 @@ import logging
 import re
 import time
 
-from .dialogue import INTENTS, REFUND, explain, intent, invoice_line, last_subject
-from .provider import PROMPT, Unavailable
+from .desk_agent import run_live
+from .dialogue import (
+    CONFIRM,
+    REFUND,
+    VOICE_CASE_REQUEST,
+    VOICE_DECLINE,
+    VOICE_REFUND_CONFIRM,
+    explain,
+    intent,
+    invoice_line,
+    last_subject,
+    named_plans,
+    voice_repeat_prompt,
+)
+from .provider import Unavailable
 from .scenarios import SCENARIOS, scenario_for
-from .retrieval import search
-from .tools import action
+from .retrieval import CATALOG, renewal_policy, search
+from .tools import PRIVATE_RECORD, action, money, record_refs, renewal_review, utc_date
 from .store import Conflict, Limit
 
 LOG = logging.getLogger("uvicorn.error.loopp")
-TOOLS = {
-    "verify_account": "Verify the selected demo identity, owned invoice, plan and contract.",
-    "search_policy": "Find applicable policy evidence for the user's question.",
-    "check_eligibility": "Apply the cited renewal rules and offer the verified invoice for confirmation.",
-    "issue_refund": "Commit the confirmed refund after rechecking eligibility.",
-    "find_receipt": "Read the existing refund receipt for the owned invoice.",
-    "describe_account": "Explain verified plan and contract details.",
-    "create_ticket": "Persist a human handoff when policy cannot support a decision.",
-    "clarify": "Ask which billing issue the customer wants help with.",
-    "read_invoice": "Read the verified date, amount and identifier on the customer's latest invoice.",
-    "clarify_payment": "Distinguish the subscription invoice from a bank statement.",
-    "explain_previous": "Explain the previous verified answer in everyday language.",
-    "acknowledge": "Acknowledge the customer without changing their account.",
-    "find_case": "Look up the customer's latest recorded support case.",
-    "check_schedule": "Check the available billing dates.",
-}
 LABELS = {
     "verify_account": "Verifying account",
     "search_policy": "Searching renewal policies",
     "check_eligibility": "Checking refund eligibility",
     "issue_refund": "Issuing simulated refund",
     "find_receipt": "Looking up receipt",
+    "find_receipt_date": "Reading the receipt issue date",
+    "compare_plans": "Reading plan refund policies",
+    "protect_record": "Checking record access",
     "describe_account": "Checking account details",
+    "describe_contract_review": "Reading your contract refund review",
+    "guide_password_recovery": "Checking account recovery options",
+    "explain_scope": "Checking support scope",
     "create_ticket": "Opening a support case",
     "clarify": "Clarifying request",
     "read_invoice": "Reading your invoice",
@@ -42,6 +45,7 @@ LABELS = {
     "explain_previous": "Reviewing the last answer",
     "acknowledge": "Acknowledging your reply",
     "find_case": "Looking up your support case",
+    "find_case_date": "Reading the case opening date",
     "check_schedule": "Checking available billing dates",
 }
 DIRECT_TOOLS = {
@@ -50,11 +54,28 @@ DIRECT_TOOLS = {
     "explain": "explain_previous",
     "payment_scope": "clarify_payment",
     "case_status": "find_case",
+    "case_date": "find_case_date",
+    "receipt_date": "find_receipt_date",
+    "receipt_reference": "find_receipt",
+    "plan_policy": "compare_plans",
+    "private_record": "protect_record",
+    "contract_details": "describe_contract_review",
+    "password_help": "guide_password_recovery",
+    "out_of_scope": "explain_scope",
     "next_invoice": "check_schedule",
 }
 
 
-async def run(store, provider, sid, turn, question, mode, fault=None):
+async def run(store, provider, sid, turn, question, mode, fault=None, *, confirmation=None):
+    engine = (
+        run_live(store, provider, sid, turn, question, mode, fault, confirmation=confirmation)
+        if provider.key else run_fixture(store, provider, sid, turn, question, mode, fault)
+    )
+    async for event in engine:
+        yield event
+
+
+async def run_fixture(store, provider, sid, turn, question, mode, fault=None):
     start = time.monotonic()
 
     async def emit(name, data, terminal=None):
@@ -74,27 +95,55 @@ async def run(store, provider, sid, turn, question, mode, fault=None):
         return event
 
     acc = await asyncio.to_thread(store.session, sid)
-    history = await asyncio.to_thread(store.history, sid, 8)
-    subject, previous_rule = last_subject(history)
-    category = intent(question, acc, subject)
-    memory = []
-    for previous in history:
-        if previous["id"] == turn:
-            continue
-        heard = {
-            s["seq"] for s in previous["observations"] if s["kind"] == "speech_finished"
-        }
-        answer = " ".join(
-            e["text"]
-            for e in previous["events"]
-            if e["type"] == "answer.delta"
-            and (previous["mode"] == "chat" or e["seq"] in heard)
-        )
-        memory.append(
-            {"user": previous["question"][:300], "delivered_answer": answer[:400]}
-        )
+    history = await asyncio.to_thread(store.history, sid)
+    subject, previous_rule, prior = last_subject(history)
+    category = intent(question, acc, subject, previous_rule)
+    clarification = "I can help with your renewal, your plan or an existing refund. Which would you like to check?"
+    clarify_outcome = "clarify"
+    requested_case = False
+    keep_pending = False
+    declined_pending = False
+    case_offer = None
+    if mode == "voice":
+        spoken = " ".join(question.lower().replace("’", "'").split())
+        if subject == "case_offered" and prior["created"] + 600 > time.time():
+            case_offer = prior
+        refund_pending = acc["pending"] and acc["expires"] > time.time()
+        offer = "case" if case_offer else "refund" if refund_pending else None
+        requested_case = bool(VOICE_CASE_REQUEST.fullmatch(spoken))
+        repeat_prompt = voice_repeat_prompt(spoken, category)
+        if category == "private_record":
+            keep_pending = True
+        elif repeat_prompt:
+            category = "clarify"
+            keep_pending = True
+            clarification = repeat_prompt
+        elif requested_case:
+            category = "handoff"
+        elif VOICE_REFUND_CONFIRM.fullmatch(spoken):
+            category = "confirm"
+        elif offer and VOICE_DECLINE.search(spoken):
+            declined_pending = True
+            if category not in DIRECT_TOOLS:
+                category = "clarify"
+                clarify_outcome = "offer_declined"
+                clarification = "Understood. You can ask again if you change your mind."
+        elif (
+            (category == "confirm" and acc["pending"])
+            or (case_offer and CONFIRM.fullmatch(spoken))
+        ):
+            category = "clarify"
+            keep_pending = True
+            clarification = (
+                "Please say if you want me to open a support case."
+                if case_offer
+                else "Please confirm explicitly that you want the refund issued."
+            )
+        elif category == "acknowledge":
+            keep_pending = True
     done, hits, rule = [], [], None
     lines = []
+    citations = []
     outcome = None
     active_tool = None
     current_reason = "The request is outside the available policies."
@@ -103,29 +152,27 @@ async def run(store, provider, sid, turn, question, mode, fault=None):
             "turn.started",
             {
                 "mode": mode,
-                "engine": "openai" if provider.key else "fixture",
-                "prompt": PROMPT,
-                "prompt_version": "billing-v1",
+                "engine": "fixture",
+                "prompt_version": "billing-fixture",
             },
         )
         if category == "unresolved":
-            if provider.key:
-                # Unfamiliar phrasing can trigger a lookup, clarification or handoff.
-                # Only explicit confirmation can enter the refund write path.
-                category, meter = await provider.choose(
-                    INTENTS,
-                    {
-                        "task": "Identify the billing intent. Clarify ambiguous requests.",
-                        "request": question,
-                        "recent_turns": memory,
-                        "last_outcome": subject,
-                    },
-                    turn,
-                )
-                yield await emit("model.usage", meter)
-            else:
-                category = "clarify"
-        if category not in {"confirm", "explain"}:
+            category = "clarify"
+        contract_rule, prior_review = None, None
+        follows_contract_review = (
+            requested_case and previous_rule and previous_rule["contract"] == "negotiated"
+            and subject in {"contract_details", "escalated", "case_status", "case_date"}
+        )
+        if acc["contract"] == "negotiated" and (
+            category in {"contract_details", "renewal", "confirm"} or follows_contract_review
+        ):
+            contract_rule = renewal_policy(acc["tier"], acc["contract"], acc["billed"])
+            if contract_rule:
+                with store.transaction() as tx:
+                    prior_review = renewal_review(tx, sid, acc["invoice"], contract_rule["id"])
+                if prior_review:
+                    category = "contract_details"
+        if declined_pending or (category != "confirm" and category not in DIRECT_TOOLS and not keep_pending):
             with store.transaction(True) as tx:
                 row = tx.lock("SELECT active FROM sessions WHERE id=?", (sid,))
                 if row["active"] != turn:
@@ -138,8 +185,10 @@ async def run(store, provider, sid, turn, question, mode, fault=None):
                 elif done[-1] == "verify_account":
                     if category in DIRECT_TOOLS:
                         options = [DIRECT_TOOLS[category]]
+                    elif requested_case and case_offer:
+                        options = ["create_ticket"]
                     elif category == "confirm" and not acc["pending"]:
-                        options = ["find_receipt", "clarify"]
+                        options = ["find_receipt"]
                     elif category == "clarify":
                         options = ["clarify"]
                     else:
@@ -152,7 +201,12 @@ async def run(store, provider, sid, turn, question, mode, fault=None):
                         and category in ("confirm", "renewal")
                     )
                 ):
-                    options = ["create_ticket"]
+                    if mode == "voice" and not requested_case:
+                        options = ["clarify"]
+                        clarify_outcome = "case_offered"
+                        clarification = "A support specialist can review this. Tell me explicitly if you want a support case."
+                    else:
+                        options = ["create_ticket"]
                 else:
                     options = [
                         {
@@ -160,31 +214,9 @@ async def run(store, provider, sid, turn, question, mode, fault=None):
                             "renewal": "check_eligibility",
                             "receipt": "find_receipt",
                             "account": "describe_account",
-                        }[category],
-                        "create_ticket",
+                        }[category]
                     ]
-                if provider.key and len(options) > 1:
-                    name, meter = await provider.choose(
-                        {k: TOOLS[k] for k in options},
-                        {
-                            "current_request": question,
-                            "recent_turns": memory,
-                            "intent_hint": category,
-                            "completed": done,
-                            "account": {
-                                "tier": acc["tier"],
-                                "contract": acc["contract"],
-                            },
-                            "evidence": hits,
-                            "confirmation_bound": bool(
-                                acc["pending"] and category == "confirm"
-                            ),
-                        },
-                        turn,
-                    )
-                    yield await emit("model.usage", meter)
-                else:
-                    name = options[0]
+                name = options[0]
                 active_tool = name
                 yield await emit("tool.started", {"tool": name, "label": LABELS[name]})
                 detail = {}
@@ -211,7 +243,7 @@ async def run(store, provider, sid, turn, question, mode, fault=None):
                     topic = {"confirm": "renewal", "handoff": None}.get(
                         category, category
                     )
-                    cutoff = 0.32 if provider.key else 0.14
+                    cutoff = 0.14
                     rule = next(
                         (
                             h
@@ -281,20 +313,75 @@ async def run(store, provider, sid, turn, question, mode, fault=None):
                 elif name == "explain_previous":
                     rule = previous_rule
                     lines, outcome = explain(acc, subject, rule), "explained"
-                elif name == "find_case":
+                elif name in {"find_case", "find_case_date"}:
+                    refs = record_refs(question, "CS-")
+                    query = "SELECT receipt,created,details FROM actions WHERE sid=? AND kind='create_ticket'"
+                    params = (sid,)
+                    if len(refs) == 1:
+                        query += " AND receipt=?"
+                        params += (next(iter(refs)),)
                     with store.transaction() as tx:
-                        case = tx.one(
-                            "SELECT receipt,created FROM actions WHERE sid=? AND kind='create_ticket' ORDER BY created DESC LIMIT 1",
-                            (sid,),
+                        case = tx.one(query + " ORDER BY created DESC LIMIT 1", params)
+                    if refs and (not case or refs != {case["receipt"]}):
+                        lines, outcome = [PRIVATE_RECORD], "private_record"
+                    elif not case:
+                        lines, outcome = ["There is no support case recorded for this account."], "clarify"
+                    elif re.search(r"\b(?:resolv\w*|closed|resolution)\b", question, re.I):
+                        lines = [f"Support case {case['receipt']} is queued for human review. A resolution date is unavailable."]
+                        outcome = "case_status"
+                    elif name == "find_case_date":
+                        opened = utc_date(case["created"], with_time=True)
+                        lines = [f"Support case {case['receipt']} was opened on {opened}."]
+                        outcome = "case_date"
+                    else:
+                        lines = [f"Support case {case['receipt']} is queued for human review."]
+                        outcome = "case_status"
+                    if case and outcome in {"case_status", "case_date"}:
+                        rule = CATALOG.get(json.loads(case["details"]).get("policy"))
+                elif name == "protect_record":
+                    lines, outcome = [PRIVATE_RECORD], "private_record"
+                elif name == "guide_password_recovery":
+                    lines = ["Use the account recovery option where you sign in to reset your password. This desk helps with billing questions."]
+                    outcome = "password_help"
+                elif name == "explain_scope":
+                    lines = ["This desk helps with Loopp billing, including renewal charges, refunds and support cases."]
+                    outcome = "out_of_scope"
+                elif name == "describe_contract_review":
+                    if not contract_rule:
+                        lines, outcome = ["I can look up the renewal policy for your current plan or help with an invoice."], "clarify"
+                    else:
+                        rule = contract_rule
+                        if re.search(r"\bpartial\b", question, re.I):
+                            lines = ["A specialist needs to assess whether a partial refund is available under your negotiated terms."]
+                        else:
+                            lines = [f"Your {money(acc['amount'])} renewal is on negotiated terms, so a specialist needs to review the refund. The desk has your invoice and contract status. The specific contract terms aren’t recorded here."]
+                        if prior_review:
+                            lines.append(f"Case {prior_review['receipt']} is already queued for human review.")
+                        outcome = "contract_details"
+                elif name == "compare_plans":
+                    requested = named_plans(question) or set(SCENARIOS)
+                    for plan in ("Starter", "Pro", "Contract"):
+                        if plan not in requested:
+                            continue
+                        public_rule = renewal_policy(
+                            "Pro" if plan == "Contract" else plan,
+                            "negotiated" if plan == "Contract" else "active",
                         )
-                    lines = (
-                        [
-                            f"Your latest support case is {case['receipt']}. It is queued for human review."
-                        ]
-                        if case
-                        else ["There is no support case recorded for this account."]
-                    )
-                    outcome = "case_status" if case else "clarify"
+                        if not public_rule:
+                            continue
+                        if plan == "Contract":
+                            lines.append("Negotiated contracts go to human review for renewal refunds.")
+                        else:
+                            lines.append(
+                                f"{plan} allows a full refund within {public_rule['days']} calendar days on paid renewals up to {money(public_rule['cap'])}."
+                            )
+                        citations.append(public_rule)
+                    if len(citations) > 1:
+                        lines.append("All three workspaces offer chat and voice. Billing records stay in their own workspace.")
+                        citations.append(None)
+                    elif not lines:
+                        lines = ["I don’t have current published refund terms for that plan."]
+                    outcome = "plan_policy"
                 elif name == "describe_account":
                     lines, outcome = (
                         [
@@ -303,16 +390,19 @@ async def run(store, provider, sid, turn, question, mode, fault=None):
                         "answered",
                     )
                 elif name == "clarify":
-                    lines, outcome = (
-                        [
-                            "I can help with your renewal, your plan or an existing refund. Which would you like to check?"
-                        ],
-                        "clarify",
-                    )
+                    lines, outcome = [clarification], clarify_outcome
                 else:
+                    reason, summary = current_reason, question
+                    if name == "create_ticket" and case_offer:
+                        reason = case_offer["events"][-1]["offer_reason"]
+                        summary = case_offer["question"]
+                        if previous_rule and previous_rule["contract"] == "negotiated":
+                            rule = previous_rule
                     lines, outcome = await asyncio.to_thread(
-                        action, store, sid, turn, name, rule, current_reason, question
+                        action, store, sid, turn, name, rule, reason, summary
                     )
+                    if name in {"find_receipt", "find_receipt_date"} and not rule and outcome != "private_record":
+                        rule = CATALOG["RC-1.1"]
                     if fault == "after_commit" and outcome == "refunded":
                         yield await emit(
                             "tool.failed",
@@ -346,24 +436,28 @@ async def run(store, provider, sid, turn, question, mode, fault=None):
                 raise Unavailable(
                     "The support workflow could not finish. Please retry."
                 )
-            for line in lines:
+            for i, line in enumerate(lines):
+                source = citations[i] if citations else rule
                 yield await emit(
                     "answer.delta",
                     {
                         "text": line,
                         "citation": (
                             {
-                                "id": rule["id"],
-                                "title": rule["title"],
-                                "text": rule["text"],
+                                "id": source["id"],
+                                "title": source["title"],
+                                "text": source["text"],
                             }
-                            if rule
+                            if source
                             else None
                         ),
                     },
                 )
                 await asyncio.sleep(0)
-            yield await emit("turn.done", {"outcome": outcome}, "done")
+            result = {"outcome": outcome}
+            if outcome == "case_offered":
+                result["offer_reason"] = current_reason
+            yield await emit("turn.done", result, "done")
     except (Unavailable, Limit, TimeoutError) as exc:
         if active_tool:
             yield await emit(

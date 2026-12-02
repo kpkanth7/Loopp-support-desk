@@ -39,3 +39,12 @@ SCENARIOS = {
 
 def scenario_for(account):
     return "Contract" if account["contract"] == "negotiated" else account["tier"]
+
+
+def workspace_capabilities(account):
+    return {
+        "renewal_path": "human_review" if scenario_for(account) == "Contract" else "simulated_refund",
+        "record_scope": "current_workspace",
+        "contract_terms_available": False,
+        "support_channels": ["chat", "voice"],
+    }

@@ -1,75 +1,86 @@
 # Loopp Support Desk
 
-Loopp Support Desk helps customers identify a subscription charge, understand a refund decision, and find a receipt or support case. Chat and voice share the same conversation and invoice. All accounts and financial actions are fictional.
+I built Loopp to handle a billing question from the first message through the final receipt or support case. You can start in chat, switch to voice, and open the turn trace to see which records and policies the agent used.
 
-The [hosted desk](https://loopp-support-desk.vercel.app) currently requires a private development access code. For local testing, follow the setup below. Once the public demo launches, opening the same link will start a Pro workspace. Select **Check a refund** to try it.
+**[Try the live demo](https://loopp-support-desk.vercel.app/)** · [Architecture](#architecture) · [Policy catalog](api/policies/catalog.json)
 
-## Run locally
+## Try the demo
 
-Use Node 22, npm, Python 3.13 and uv. Docker runs the same pgvector engine used by the hosted backend.
+The desk opens in **Pro** with a fictional $24 renewal. Use **Switch** beside the workspace name to try a different customer. Every invoice, refund, and case in the demo is simulated.
 
-```sh
-cp -n .env.example .env
-docker compose up -d --wait db
-uv sync --locked
-npm --prefix web ci
-```
-
-For local pgvector, set `DATABASE_URL=postgresql://postgres:loopp-local-only@127.0.0.1:55439/loopp_support_desk` in `.env`. Leave `OPENAI_API_KEY` empty to run the offline planner. Set a private `OPERATOR_TOKEN` to use the Operations page. Start the API and frontend in separate terminals.
-
-```sh
-uv run --env-file .env python -m api.setup_db
-uv run --env-file .env uvicorn api.main:app --host 127.0.0.1 --port 8000
-```
-
-```sh
-npm --prefix web run dev -- --hostname 127.0.0.1 --port 3000
-```
-
-Open [the local desk](http://127.0.0.1:3000). For live chat and transcription, set `OPENAI_API_KEY`, run the index command with `--live`, then restart FastAPI. Indexing reuses existing embeddings by content hash. The zero-setup fallback uses SQLite when `DATABASE_URL` is empty locally. Hosted deployments require Postgres.
-
-## Try the assessment
-
-| Demo customer | What to try in a fresh workspace |
+| Workspace | What you can try |
 | --- | --- |
-| Jamie Davis · Pro | Select **Check a refund** on the $24 studio renewal. Enable **Voice mode** at the top of the desk and say “Yes, please.” Interrupt the spoken reply and ask for the refund receipt in chat. |
-| Mina Patel · Starter | Ask whether the $12 renewal qualifies. It was billed five days ago and the window is three days. Ask “Why not?”, then “When was my last renewal?” to get the reason and the invoice date. |
-| Rowan Brooks · Contract | Select **Review contract refund** on the $180 team invoice. Negotiated terms require a person to review it. Ask for the case number to retrieve the existing case. |
+| **Pro · Jamie Davis** | Select **Check a refund**. The $24 renewal starts five days old, inside Pro’s seven-day window and $50 limit. When the desk asks for confirmation, turn on **Voice mode** and say “Yes, issue the refund.” Follow up with “When was my refund receipt issued?” |
+| **Starter · Mina Patel** | Ask “Can I get a refund on my renewal?” The $12 charge starts five days old. It fits the $25 limit but falls outside Starter’s three-day window. Ask why, then ask when the renewal was billed. |
+| **Contract · Rowan Brooks** | Select **Review contract refund** for the $180 team renewal. Negotiated renewals require human review. Ask the desk to open a case, then ask when it was opened. |
 
-Select **Turn trace** to inspect the policy evidence and tool decisions. **Clear chat** clears conversational memory and pending confirmation. Receipts, cases and the invoice stay on the account. **Switch** opens a fresh scenario. Under **Recovery controls**, try a policy timeout or a lost response after a refund commits.
+- **Voice mode** shows live captions and mic activity. Try speaking while a reply is playing to ask a follow-up. In **Voice settings**, preview Jenny or Ryan and choose the voice that sounds right to you.
+- **View trace** shows the tools, policy scores, prompt version, server and browser timings, and the model’s token usage and estimated cost.
+- **Compare refund policies** shows the published rules side by side. **Recovery controls** can simulate a policy timeout or a lost response after a refund was recorded.
 
 ## Architecture
 
-- **Next.js + TypeScript** maintains one conversation across chat and voice. A fetch-based SSE stream appends approved sentences as tools finish. The voice adapter uses a WebSocket, 24 kHz PCM, browser voice-activity detection, interim captions and local playback cancellation.
-- **FastAPI** routes familiar invoice lookups, acknowledgements and explanations using verified records and recent completed turns, with zero model calls on those paths. For unfamiliar phrasing the live planner can classify the request. Policy decisions use a bounded tool loop with OpenAI Responses function calling. Only an explicit confirmation can enter the refund write path, which rechecks ownership, confirmation expiry, policy version, amount and a unique invoice refund key.
-- **Retrieval** splits six versioned support documents at clause boundaries. Each chunk keeps its heading, rule and exceptions together. SQL filters tier, contract and effective date before exact cosine top-three search. This small corpus fits an exact scan. Live retrieval uses 256-dimensional OpenAI embeddings. Fixture retrieval uses a deterministic hashed vector. Their similarity thresholds are independent.
-- **Guardrails** require a supported topic and applicable evidence above threshold. Missing confirmation asks for a next step. Insufficient evidence opens a ticket. This intentionally narrow billing domain makes amounts, denials and completed actions independently checkable. The exact-text renderer trades some expressiveness for auditable replies.
-- **Observability** connects each turn to tool spans, the prompt version, policy scores, model usage, estimated cost and structured server logs. Client timing uses the browser clock. Voice delivery distinguishes completed sentences from interrupted playback. The application stores transcripts and retains no raw microphone recordings.
-
-## Verification
-
-```sh
-uv run python -m unittest evals.test_support
-uv run python -m evals.calibrate
-uv run python -m evals.run
-npm --prefix web run typecheck
-npm --prefix web run build
+```mermaid
+flowchart TD
+    Desk["Next.js desk on Vercel"]
+    Desk -->|Chat message| Session["FastAPI resolves the workspace"]
+    Desk -->|Mic audio| Voice["FastAPI voice WebSocket"]
+    Voice -->|Audio frames| Transcript["OpenAI live transcription"]
+    Transcript -->|Captions via FastAPI| VoiceTurn["Desk submits the final transcript"]
+    VoiceTurn -->|Voice message| Session
+    Session -->|Current request and recent context| Agent["OpenAI Responses agent"]
+    Agent -->|Chooses a tool| Tools["FastAPI tools enforce scope and confirmation"]
+    Tools -->|Find the applicable policy| Search["Filter by tier, contract and invoice date"]
+    Catalog["Versioned policy catalog"] --> Search
+    Search -->|Rank matching vectors| DB["Supabase Postgres with pgvector"]
+    DB -->|Ranked clause IDs| Search
+    Search -->|Policy evidence| Tools
+    Tools -->|Look up records or commit an action| DB
+    DB -->|Verified records| Tools
+    Tools -->|Tool result for the next model step| Agent
+    Tools -->|Live status events over SSE| Desk
+    Agent -->|Proposed reply| Check["FastAPI validates the reply"]
+    Check -->|Chat reply, citations and trace over SSE| Desk
+    Check -->|Verified reply text for voice| Speech["Azure Speech"]
+    Speech -->|Jenny or Ryan audio| Desk
 ```
 
-| Check | Observed result |
-| --- | --- |
-| Development and held-out fixtures | 30/30 in each split matched the expected disposition, evidence and ledger on SQLite and local PostgreSQL with pgvector 0.8.7. |
-| Fixture billing facts | 0 unsupported among 191 checks of amounts, identifiers, eligibility, policy limits, account facts and citations. Negative controls catch fabricated amounts and receipts. |
-| Live smoke sample | Three text conversations produced the expected Pro eligibility, Starter denial and human ticket. One synthetic microphone recording produced interim and final captions, grounded eligibility and speech playback. The four stored turns passed 19 targeted billing-fact checks. |
-| Browser behavior | Chrome showed the first answer while the second SSE frame was withheld. Refund, reload, session switching, trace access and mobile width passed. A separate virtual-mic test interrupted active browser speech via the actual audio worklet. |
-| Hosted walkthrough | On Vercel and Supabase, Chrome streamed the Pro eligibility answer and opened the tool trace. Synthetic microphone audio produced interim captions and a final “Yes, please.” The refund committed once, a second audio input interrupted browser speech, and a subsequent chat lookup retrieved the receipt after reload. |
+I wanted the model to handle the wording and decide which tool to use next. FastAPI owns the workspace boundary and the checks that decide whether a tool can read a record or write a refund or case. A normal refund turn chains **verify account → retrieve policy → check eligibility**. The next turn can issue the refund after confirmation. Chat and voice share the conversation and the action ledger, so the receipt stays available on either channel. [Agent loop](api/desk_agent.py) · [Action checks](api/tools.py)
 
-The 60 fixtures exercise the guardrails with a deterministic planner. Four live turns are a smoke sample. The targeted fact checker covers the billing domain and does not estimate a general model hallucination rate. The live embedding threshold is provisional. The offline sweep shows how raising the threshold changes evidence coverage. Real room noise, device-specific voices and production latency still require testing on the recording device.
+### Tech stack
+
+| Technology | What I use it for |
+| --- | --- |
+| **Next.js, React, TypeScript** | The chat and voice UI, trace drawer, and server-sent event stream. |
+| **Python and FastAPI** | Session handling, WebSocket audio, tool execution, reply validation, and request limits. |
+| **OpenAI** | `gpt-6-luna` through the Responses API for reasoning and tool calls, `gpt-live-transcribe` for captions, and `text-embedding-3-small` for policy vectors. |
+| **Azure Speech** | Jenny and Ryan playback on an F0 Speech resource. The hosted backend uses Vercel OIDC and Microsoft Entra for short-lived credentials. |
+| **Supabase Postgres and pgvector** | Workspace sessions, conversations, action and usage ledgers, and vector search for policies. |
+| **Vercel** | Hosts the frontend and FastAPI backend under the same public URL. |
+
+## Policies and guardrails
+
+The [policy catalog](api/policies/catalog.json) has six sample documents. They cover Pro and Starter renewal refunds, an archived Pro rule, negotiated contracts, refund receipts, and account verification. I split them by section, keeping each rule and its exceptions together. The catalog currently has one chunk per document.
+
+Live policy search uses 256-dimensional embeddings. It filters by plan, contract status, and invoice date before comparing vectors by cosine similarity. That keeps an archived rule tied to the invoices it actually governed. The live similarity cutoff is **0.32**. Refund eligibility also requires the exact rule in effect for that invoice. Receipts and cases come straight from the current workspace’s ledger. [Retrieval code](api/retrieval.py) · [Database schema](api/schema.sql)
+
+Refunds and cases require explicit customer approval. The server rechecks the pending refund before writing it. If the response is lost after a refund commits, the receipt lookup can recover the original record. **Clear chat** resets conversation context and pending confirmation. The invoice, cases, and receipts stay in the workspace.
 
 ## Hosting and spend
 
-The Vercel configuration routes the frontend and FastAPI service under one origin. The demo uses a dedicated Postgres project with pgvector, a private schema and a restricted database login. Configure `DATABASE_URL`, `OPENAI_API_KEY` and `OPERATOR_TOKEN` on the server. During private development, set `REVIEWER_CODE` on Vercel. It gates workspace creation and isolates private sessions from previously issued public cookies. The API rate-limits workspace creation, chat turns and voice sessions. [Vercel Services](https://vercel.com/docs/services) and [Supabase pgvector](https://supabase.com/docs/guides/ai/vector-columns).
+I put the limits in the backend so the public demo can stay open on a small budget. Before a metered call, Loopp reserves room in the shared ledger. A request that would exceed the available allowance is rejected before synthesis or inference.
 
-Before each paid model or embedding request, the backend atomically reserves its estimated maximum cost in the database. Chat uses reported tokens to settle the reservation. Voice reserves $0.034 before connecting and reconciles a time-based estimate when the socket closes. An uncertain charge stays reserved. If the next reservation would exceed the allowance, the app refuses the call before contacting OpenAI. The Operations page shows settled and reserved usage together. OpenAI billing is authoritative for the invoice.
+| Limit | Public demo |
+| --- | --- |
+| **OpenAI** | **$1 lifetime** shared by all visitors across replies, embeddings, and live transcription. |
+| **Azure Speech** | **20,000 characters per rolling 24 hours**, **70,000 per rolling seven days**, and **100,000 per UTC calendar month**. Each synthesis request must fit all three. |
+| **Chat and voice turns** | **5 submitted turns per minute** per workspace session across both channels. |
+| **Microphone** | **90 seconds** per connection, **3 starts per minute**, and one active connection per workspace session. |
+| **Speech requests** | **5 per minute** per workspace session and **15 per minute** across the demo. |
+| **Agent loop** | Up to **7 model calls per turn** with a **28-second** deadline. |
 
-Local calls and code-protected hosted calls use the development pool. This installation divides its $1 development allowance equally between its two databases. Code-free hosted access uses a separate, lifetime public pool, initially $0. At the owner's explicit launch, set that pool to $1 in the existing hosted ledger and remove the development code from the public deployment. Redeploying or opening another workspace does not reset the balance. The backend also limits public reservations to a cumulative $2 if an administrator configures a higher allowance.
+[Operations](https://loopp-support-desk.vercel.app/operations) shows the ledger to the operator. Turn trace shows the estimate for an individual reply. The bundled voice previews play without a synthesis request. [Budget enforcement](api/store.py)
+
+## Verification
+
+The offline evaluation covers 60 billing cases across development and held-out sets. The regression tests also cover session isolation, safe retries, receipt recovery, voice interruption, and concurrent budget reservations. I used a metered live-model check to exercise tool choice separately from the offline fixtures. [Policy evaluation](evals/cases.json) · [Agent tests](evals/test_desk_agent.py) · [Voice tests](web/tests/voice.test.cjs)

@@ -3,6 +3,9 @@ import { useEffect, useRef, useState } from "react";
 type Data = {
   alerts: string[];
   budgets: { pool: string; cap: number; used: number }[];
+  speech_configured?: boolean;
+  speech_budgets?: { pool: string; window: "day" | "week" | "month"; cap: number;
+    used: number; reserved: number; remaining: number }[];
   traces: {
     id: string;
     mode: string;
@@ -95,6 +98,27 @@ export default function Operations() {
               </div>
             ))}
           </div>
+          <h2>Speech character allowance</h2>
+          {data.speech_configured === false && <p>Azure Speech needs configuration.</p>}
+          {!!data.speech_budgets?.length && (
+            <table>
+              <thead>
+                <tr><th>Pool</th><th>Window</th><th>Used</th><th>Reserved</th><th>Remaining</th><th>Limit</th></tr>
+              </thead>
+              <tbody>
+                {data.speech_budgets.map((b) => (
+                  <tr key={b.pool + b.window}>
+                    <td>{b.pool}</td>
+                    <td>{{ day: "Rolling 24 hours", week: "Rolling 7 days", month: "UTC calendar month" }[b.window]}</td>
+                    <td>{b.used.toLocaleString()}</td>
+                    <td>{b.reserved.toLocaleString()}</td>
+                    <td>{b.remaining.toLocaleString()}</td>
+                    <td>{b.cap.toLocaleString()}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          )}
           <h2>Recent traces</h2>
           <table>
             <thead>

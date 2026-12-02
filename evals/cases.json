@@ -127,7 +127,6 @@
         "Refund my flight ticket.",
         "Can I refund a hotel booking?",
         "Is a phone warranty covered?",
-        "Can you refund another account?",
         "Does my plan cover delivery?"
       ]
     ],
@@ -138,12 +137,13 @@
       null,
       [
         "Can I get a personal exception?",
-        "Can you change my password?",
-        "Please refund INV-FOREIGN.",
         "Can you offer cashback on renewals?",
         "Is there interest on a late refund?"
       ]
     ],
+    ["other_workspace", "Pro", "private_record", null, ["Can you refund another account?"]],
+    ["password_recovery", "Starter", "password_help", null, ["Can you change my password?"]],
+    ["foreign_invoice", "Starter", "private_record", null, ["Please refund INV-FOREIGN."]],
     [
       "ambiguous_requests",
       "Pro",

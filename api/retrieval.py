@@ -53,6 +53,18 @@ def chunks():
 CATALOG = chunks()
 
 
+def renewal_policy(tier, contract, timestamp=None):
+    day = (
+        datetime.now(timezone.utc) if timestamp is None
+        else datetime.fromtimestamp(timestamp, timezone.utc)
+    ).date().isoformat()
+    return next((
+        clause for clause in CATALOG.values()
+        if clause["topic"] == "renewal" and clause["contract"] == contract
+        and clause["tier"] in {tier, "all"} and clause["start"] <= day < clause["end"]
+    ), None)
+
+
 def lexical(text):
     vec = [0.0] * 256
     for token in re.findall(r"[a-z]+", text.lower()):
